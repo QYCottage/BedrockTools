@@ -6,7 +6,6 @@
 class ColoredLightsModule : public Module {
 public:
     ColoredLightsModule();
-    ~ColoredLightsModule() override;
 
     void onInit() override;
     void onEnable() override;

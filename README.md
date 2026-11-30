@@ -50,13 +50,11 @@ Requirements:
 Build for Android ARM64:
 
 ```sh
-xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
+xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c --ndk_sdkver=28 --ndk_stdcxx=c++_shared
 xmake -y
 ```
 
 The release build produces `libBedrockTools.so` and `BedrockTools.levipack` in the xmake target directory.
-
-Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 
 Example event subscription from another native mod:
 

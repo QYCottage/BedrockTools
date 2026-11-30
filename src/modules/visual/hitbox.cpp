@@ -2,14 +2,13 @@
 #include <bedrocktools/memory/Signatures.hpp>
 #include "core/memory/Hooks.hpp"
 #include "core/RenderState.hpp"
+#include "sdk/world/NearbyActors.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <cmath>
 #include <string>
-#include <cstring>
-#include <vector>
-#include <utility>
+#include <array>
 
 typedef void (*Tessellator_begin_t)(void* tessellator, void* debugCallback, int primitiveMode, int vertexCount, int noIndices);
 typedef void (*Tessellator_color_t)(void* tessellator, float r, float g, float b, float a);
@@ -18,19 +17,6 @@ typedef void (*MeshHelpers_renderMeshImmediately_t)(void* screenContext, void* t
 
 typedef bool (*Actor_isPlayer_t)(void* actor);
 typedef bool (*Actor_isInvisible_t)(void* actor);
-struct DistanceSortedActor {
-    void* mActor;
-    float mDistance;
-    float _pad;
-};
-
-struct ActorVec {
-    DistanceSortedActor* begin;
-    DistanceSortedActor* end;
-    DistanceSortedActor* cap;
-};
-
-typedef ActorVec (*Actor_fetchNearbyActorsSorted_t)(void* actor, void* extent, int actorType);
 
 struct HashedString {
     uint64_t mStrHash;
@@ -124,7 +110,6 @@ static MeshHelpers_renderMeshImmediately_t s_renderMesh = nullptr;
 
 static Actor_isPlayer_t                   s_actorIsPlayer = nullptr;
 static Actor_isInvisible_t                s_actorIsInvisible = nullptr;
-static Actor_fetchNearbyActorsSorted_t    s_actorFetchNearby = nullptr;
 
 static MaterialPtr s_matSelection;
 static uintptr_t    s_renderMaterialGroup = 0;
@@ -234,136 +219,109 @@ static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
     bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
     if (!shaderColor) return;
 
-    auto drawLines = [&](const std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>>& lines, uint32_t color) {
-        if (lines.empty()) return;
-        float r = ((color >> 16) & 0xFF) / 255.0f;
-        float g = ((color >>  8) & 0xFF) / 255.0f;
-        float b = ((color      ) & 0xFF) / 255.0f;
-        float a = ((color >> 24) & 0xFF) / 255.0f;
-
-        s_tessBegin(tessellator, nullptr, 4, static_cast<int>(lines.size() * 2), 0);
-        s_tessColor(tessellator, r, g, b, a);
-
-        for (const auto& line : lines) {
-            bedrocktools::sdk::Vec3 p1 = line.first;
-            bedrocktools::sdk::Vec3 p2 = line.second;
-            p1.x -= camX; p1.y -= camY; p1.z -= camZ;
-            p2.x -= camX; p2.y -= camY; p2.z -= camZ;
-            s_tessVertex(tessellator, p1.x, p1.y, p1.z);
-            s_tessVertex(tessellator, p2.x, p2.y, p2.z);
-        }
-
-        char pad[0x58];
-        memset(pad, 0, sizeof(pad));
-        s_renderMesh(screenContext, tessellator, matInner, pad);
+    using bedrocktools::sdk::Vec3;
+    struct Line {
+        Vec3 first;
+        Vec3 second;
+        std::uint32_t color;
     };
 
-    auto drawBox = [&](const AABB& aabb, uint32_t color) {
-        std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> lines;
-        bedrocktools::sdk::Vec3 mn = aabb.min;
-        bedrocktools::sdk::Vec3 mx = aabb.max;
+    std::array<Line, 512> lines;
+    std::size_t lineCount = 0;
 
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mn.y, mn.z}, bedrocktools::sdk::Vec3{mx.x, mn.y, mn.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mn.y, mn.z}, bedrocktools::sdk::Vec3{mx.x, mn.y, mx.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mn.y, mx.z}, bedrocktools::sdk::Vec3{mn.x, mn.y, mx.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mn.y, mx.z}, bedrocktools::sdk::Vec3{mn.x, mn.y, mn.z}});
-
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mx.y, mn.z}, bedrocktools::sdk::Vec3{mx.x, mx.y, mn.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mx.y, mn.z}, bedrocktools::sdk::Vec3{mx.x, mx.y, mx.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mx.y, mx.z}, bedrocktools::sdk::Vec3{mn.x, mx.y, mx.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mx.y, mx.z}, bedrocktools::sdk::Vec3{mn.x, mx.y, mn.z}});
-
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mn.y, mn.z}, bedrocktools::sdk::Vec3{mn.x, mx.y, mn.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mn.y, mn.z}, bedrocktools::sdk::Vec3{mx.x, mx.y, mn.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mx.x, mn.y, mx.z}, bedrocktools::sdk::Vec3{mx.x, mx.y, mx.z}});
-        lines.push_back({bedrocktools::sdk::Vec3{mn.x, mn.y, mx.z}, bedrocktools::sdk::Vec3{mn.x, mx.y, mx.z}});
-
-        drawLines(lines, color);
-    };
-
-    bedrocktools::sdk::Vec3 localPos = g_playerPos;
-    float dx = camX - localPos.x;
-    float dy = camY - (localPos.y + 1.62f);
-    float dz = camZ - localPos.z;
-    bool isThirdPerson = (dx*dx + dy*dy + dz*dz) > 0.05f;
-
-    auto renderActor = [&](void* ent) {
-        AABB aabb;
-        if (!getActorAABB(ent, aabb)) return;
-
-        drawBox(aabb, g_hitboxMod->hitboxColor);
-
-        if (g_hitboxMod->showEyeLine) {
-            float minX = aabb.min.x;
-            float maxX = aabb.max.x;
-            float minZ = aabb.min.z;
-            float maxZ = aabb.max.z;
-
-            float entityHeight = aabb.max.y - aabb.min.y;
-            float eyeHeight = aabb.min.y + entityHeight * 0.85f;
-
-            std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> eyeLines;
-            eyeLines.push_back({bedrocktools::sdk::Vec3{minX, eyeHeight, minZ}, bedrocktools::sdk::Vec3{maxX, eyeHeight, minZ}});
-            eyeLines.push_back({bedrocktools::sdk::Vec3{maxX, eyeHeight, minZ}, bedrocktools::sdk::Vec3{maxX, eyeHeight, maxZ}});
-            eyeLines.push_back({bedrocktools::sdk::Vec3{maxX, eyeHeight, maxZ}, bedrocktools::sdk::Vec3{minX, eyeHeight, maxZ}});
-            eyeLines.push_back({bedrocktools::sdk::Vec3{minX, eyeHeight, maxZ}, bedrocktools::sdk::Vec3{minX, eyeHeight, minZ}});
-            drawLines(eyeLines, g_hitboxMod->eyeLineColor);
-        }
-
-        if (g_hitboxMod->showLookLine) {
-            bedrocktools::sdk::Vec2 rot = getActorRotation(ent);
-            static constexpr float PI = 3.14159265f;
-            static constexpr float DEG_TO_RAD = PI / 180.0f;
-
-            float yawR = rot.y * DEG_TO_RAD;
-            float pitchR = rot.x * DEG_TO_RAD;
-            float dirX = -sinf(yawR) * cosf(pitchR);
-            float dirY = -sinf(pitchR);
-            float dirZ = cosf(yawR) * cosf(pitchR);
-
-            float entityHeight = aabb.max.y - aabb.min.y;
-            float eyeHeight = aabb.min.y + entityHeight * 0.85f;
-            float centerX = (aabb.min.x + aabb.max.x) * 0.5f;
-            float centerZ = (aabb.min.z + aabb.max.z) * 0.5f;
-
-            bedrocktools::sdk::Vec3 start = {centerX, eyeHeight, centerZ};
-            float lineLen = g_hitboxMod->lookLineLength;
-            bedrocktools::sdk::Vec3 end = {start.x + dirX * lineLen, start.y + dirY * lineLen, start.z + dirZ * lineLen};
-
-            std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> lookLines;
-            lookLines.push_back({start, end});
-            drawLines(lookLines, g_hitboxMod->lookLineColor);
-        }
-    };
-
-    if (g_hitboxMod->showSelf && isThirdPerson) {
-        renderActor(g_localPlayerPtr);
-    }
-
-    if (s_actorFetchNearby) {
-        bedrocktools::sdk::Vec3 extent = {30.0f, 30.0f, 30.0f};
-        ActorVec actors = s_actorFetchNearby(g_localPlayerPtr, &extent, kMobActorType);
-
-        if (actors.begin && actors.end) {
-            for (DistanceSortedActor* it = actors.begin; it < actors.end; ++it) {
-                void* ent = it->mActor;
-                if (!ent || ent == g_localPlayerPtr) continue;
-
-                bool isPlayer = false;
-                if (s_actorIsPlayer) {
-                    isPlayer = s_actorIsPlayer(ent);
-                }
-
-                if (isPlayer && !g_hitboxMod->showPlayers) continue;
-
-                if (!isPlayer && (!g_hitboxMod->showEntities || !hasCategory(ent, 2))) continue;
-
-                if (s_actorIsInvisible && s_actorIsInvisible(ent)) continue;
-
-                renderActor(ent);
+    const auto drawLines = [&] {
+        if (!lineCount) return;
+        s_tessBegin(tessellator, nullptr, 4, static_cast<int>(lineCount * 2), 0);
+        std::uint32_t previousColor = 0;
+        for (std::size_t index = 0; index < lineCount; ++index) {
+            const auto& [first, second, color] = lines[index];
+            if (index == 0 || color != previousColor) {
+                const float r = ((color >> 16) & 0xFF) / 255.0f;
+                const float g = ((color >> 8) & 0xFF) / 255.0f;
+                const float b = (color & 0xFF) / 255.0f;
+                const float a = ((color >> 24) & 0xFF) / 255.0f;
+                s_tessColor(tessellator, r, g, b, a);
+                previousColor = color;
             }
+            s_tessVertex(tessellator, first.x - camX, first.y - camY, first.z - camZ);
+            s_tessVertex(tessellator, second.x - camX, second.y - camY, second.z - camZ);
+        }
+        char meshData[bedrocktools::sdk::offsets::OverlayMesh::RenderMeshDataSize]{};
+        s_renderMesh(screenContext, tessellator, matInner, meshData);
+        lineCount = 0;
+    };
+
+    const auto addLine = [&](Vec3 first, Vec3 second, std::uint32_t color) {
+        if (lineCount == lines.size()) drawLines();
+        lines[lineCount++] = {first, second, color};
+    };
+
+    const auto addRectangle = [&](Vec3 min, Vec3 max, float y, std::uint32_t color) {
+        const Vec3 a{min.x, y, min.z};
+        const Vec3 b{max.x, y, min.z};
+        const Vec3 c{max.x, y, max.z};
+        const Vec3 d{min.x, y, max.z};
+        addLine(a, b, color);
+        addLine(b, c, color);
+        addLine(c, d, color);
+        addLine(d, a, color);
+    };
+
+    const auto localPos = g_playerPos;
+    const float dx = camX - localPos.x;
+    const float dy = camY - (localPos.y + 1.62f);
+    const float dz = camZ - localPos.z;
+    const bool isThirdPerson = (dx * dx + dy * dy + dz * dz) > 0.05f;
+
+    const auto renderActor = [&](void* actor) {
+        AABB aabb;
+        if (!getActorAABB(actor, aabb)) return;
+        const auto [min, max] = aabb;
+        const auto boxColor = g_hitboxMod->hitboxColor;
+
+        addRectangle(min, max, min.y, boxColor);
+        addRectangle(min, max, max.y, boxColor);
+        addLine({min.x, min.y, min.z}, {min.x, max.y, min.z}, boxColor);
+        addLine({max.x, min.y, min.z}, {max.x, max.y, min.z}, boxColor);
+        addLine({max.x, min.y, max.z}, {max.x, max.y, max.z}, boxColor);
+        addLine({min.x, min.y, max.z}, {min.x, max.y, max.z}, boxColor);
+
+        const float eyeHeight = min.y + (max.y - min.y) * 0.85f;
+        if (g_hitboxMod->showEyeLine) addRectangle(min, max, eyeHeight, g_hitboxMod->eyeLineColor);
+        if (g_hitboxMod->showLookLine) {
+            const auto rotation = getActorRotation(actor);
+            constexpr float radiansPerDegree = 3.14159265f / 180.0f;
+            const float yaw = rotation.y * radiansPerDegree;
+            const float pitch = rotation.x * radiansPerDegree;
+            const float horizontal = std::cos(pitch);
+            const float length = g_hitboxMod->lookLineLength;
+            const Vec3 start{(min.x + max.x) * 0.5f, eyeHeight, (min.z + max.z) * 0.5f};
+            const Vec3 end{
+                start.x - std::sin(yaw) * horizontal * length,
+                start.y - std::sin(pitch) * length,
+                start.z + std::cos(yaw) * horizontal * length,
+            };
+            addLine(start, end, g_hitboxMod->lookLineColor);
+        }
+    };
+
+    if (g_hitboxMod->showSelf && isThirdPerson) renderActor(g_localPlayerPtr);
+
+    if (g_hitboxMod->showPlayers || g_hitboxMod->showEntities) {
+        const bedrocktools::sdk::NearbyActors nearby{
+            static_cast<bedrocktools::sdk::Actor*>(g_localPlayerPtr), {30.0f, 30.0f, 30.0f}, kMobActorType};
+        for (const auto& entry : nearby.entries()) {
+            auto* actor = entry.actor;
+            if (!actor || actor == g_localPlayerPtr) continue;
+            const bool isPlayer = s_actorIsPlayer && s_actorIsPlayer(actor);
+            if (isPlayer && !g_hitboxMod->showPlayers) continue;
+            if (!isPlayer && (!g_hitboxMod->showEntities || !hasCategory(actor, 2))) continue;
+            if (s_actorIsInvisible && s_actorIsInvisible(actor)) continue;
+            renderActor(actor);
         }
     }
+
+    drawLines();
 
 }
 
@@ -420,8 +378,7 @@ void HitboxModule::onInit() {
     uintptr_t aii = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorIsInvisible);
     if (aii) s_actorIsInvisible = (Actor_isInvisible_t)aii;
 
-    uintptr_t afn = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorFetchNearbyActorsSorted);
-    if (afn) s_actorFetchNearby = (Actor_fetchNearbyActorsSorted_t)afn;
+    bedrocktools::sdk::NearbyActors::initialize();
 
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_hitboxTickCallback(event.player); });
 }

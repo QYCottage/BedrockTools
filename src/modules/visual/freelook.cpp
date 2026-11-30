@@ -9,6 +9,7 @@
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/client/ClientInstance.hpp>
+#include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <pl/Logger.hpp>
 #include <pl/ModMenu.hpp>
 #include <array>
@@ -37,57 +38,11 @@ events::Subscription tickSubscription = 0;
 events::Subscription postTickSubscription = 0;
 std::recursive_mutex stateMutex;
 
-struct InputComponent {
-    std::array<std::byte, 0x54> padding;
-    sdk::Vec3 cameraOrientation;
-    std::uint16_t flags;
-};
+constexpr std::uint16_t movementFlags = (1u << static_cast<unsigned>(MoveInputComponent::Flag::IsCameraRelativeMovementEnabled))
+    | (1u << static_cast<unsigned>(MoveInputComponent::Flag::IsRotControlledByMoveDirection));
 
-static_assert(offsetof(InputComponent, cameraOrientation) == 0x54);
-static_assert(offsetof(InputComponent, flags) == 0x60);
-constexpr std::uint16_t movementFlags = (1u << 9) | (1u << 10);
-
-InputComponent* moveInput(sdk::Player* player) {
-    if (!player) return nullptr;
-    auto* context = player->entityContext();
-    auto* registry = sdk::field<void*>(context, 0x8);
-    if (!registry) return nullptr;
-    const auto buckets = sdk::field<std::uintptr_t>(registry, 0x38);
-    const auto bucketsEnd = sdk::field<std::uintptr_t>(registry, 0x40);
-    const auto nodes = sdk::field<std::uintptr_t>(registry, 0x50);
-    const auto nodesEnd = sdk::field<std::uintptr_t>(registry, 0x58);
-    if (!buckets || !nodes || bucketsEnd <= buckets || nodesEnd <= nodes) return nullptr;
-    const auto count = (bucketsEnd - buckets) / sizeof(std::uintptr_t);
-    if (!count || (count & (count - 1))) return nullptr;
-    constexpr std::uint32_t hash = 0x018b1887;
-    const auto nodeCount = (nodesEnd - nodes) / 0x20;
-    auto index = sdk::field<std::uintptr_t>(reinterpret_cast<void*>(buckets),
-        ((count - 1) & hash) * sizeof(std::uintptr_t));
-    void* pool = nullptr;
-    for (std::uintptr_t remaining = nodeCount; remaining && index < nodeCount; --remaining) {
-        auto* node = reinterpret_cast<void*>(nodes + index * 0x20);
-        if (sdk::field<std::uint32_t>(node, 0x8) == hash) {
-            pool = sdk::field<void*>(node, 0x10);
-            break;
-        }
-        index = sdk::field<std::uintptr_t>(node, 0);
-    }
-    if (!pool) return nullptr;
-    const auto entity = sdk::field<std::uint32_t>(context, 0x10);
-    const auto sparse = sdk::field<std::uintptr_t>(pool, 0x8);
-    const auto sparseEnd = sdk::field<std::uintptr_t>(pool, 0x10);
-    const auto sparsePage = (entity & 0x3ffffu) >> 11;
-    if (!sparse || sparseEnd <= sparse || sparsePage >= (sparseEnd - sparse) / sizeof(void*)) return nullptr;
-    auto* page = sdk::field<void*>(reinterpret_cast<void*>(sparse), sparsePage * sizeof(void*));
-    if (!page) return nullptr;
-    const auto packed = sdk::field<std::uint32_t>(page, (entity & 0x7ffu) * sizeof(std::uint32_t));
-    if ((packed ^ (entity & 0xfffc0000u)) > 0x3fffeu) return nullptr;
-    const auto payload = sdk::field<std::uintptr_t>(pool, 0x50);
-    const auto payloadEnd = sdk::field<std::uintptr_t>(pool, 0x58);
-    const auto payloadPage = (packed & 0x3ffffu) >> 7;
-    if (!payload || payloadEnd <= payload || payloadPage >= (payloadEnd - payload) / sizeof(void*)) return nullptr;
-    auto* storage = sdk::field<void*>(reinterpret_cast<void*>(payload), payloadPage * sizeof(void*));
-    return storage ? reinterpret_cast<InputComponent*>(static_cast<char*>(storage) + (packed & 0x7fu) * 0x64) : nullptr;
+MoveInputComponent* moveInput(sdk::Player* player) {
+    return player ? sdk::nativeMoveInputComponent(player->entityContext()) : nullptr;
 }
 
 struct Session {
@@ -134,8 +89,8 @@ void restorePlayer(sdk::Player* player) {
 void restoreInput(sdk::Player* player, bool finishing) {
     if (!samePlayer(player) || !session.hasInput) return;
     if (auto* input = moveInput(player)) {
-        input->cameraOrientation = session.inputOrientation;
-        input->flags = static_cast<std::uint16_t>((input->flags & ~movementFlags) |
+        input->mCameraOrientation = session.inputOrientation;
+        input->mFlagValues.value = static_cast<std::uint16_t>((input->mFlagValues.value & ~movementFlags) |
             (finishing ? session.inputFlags : 0));
     }
 }
@@ -143,7 +98,7 @@ void restoreInput(sdk::Player* player, bool finishing) {
 void discardSession(sdk::Player* player) {
     if (session.player == player && session.hasInput) {
         if (auto* input = moveInput(player)) {
-            input->flags = static_cast<std::uint16_t>((input->flags & ~movementFlags) | session.inputFlags);
+            input->mFlagValues.value = static_cast<std::uint16_t>((input->mFlagValues.value & ~movementFlags) | session.inputFlags);
         }
     }
     session = {};
@@ -169,8 +124,8 @@ bool beginSession(sdk::Player* player) {
     }
     if (auto* input = moveInput(player)) {
         session.hasInput = true;
-        session.inputOrientation = input->cameraOrientation;
-        session.inputFlags = input->flags & movementFlags;
+        session.inputOrientation = input->mCameraOrientation;
+        session.inputFlags = input->mFlagValues.value & movementFlags;
     }
     return true;
 }

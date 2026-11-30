@@ -1,28 +1,9 @@
 #include "pingcounter.hpp"
 #include "modules/ModuleRegistry.hpp"
-#include <bedrocktools/memory/Signatures.hpp>
-#include "core/memory/Hooks.hpp"
-#include <bedrocktools/sdk/Memory.hpp>
-#include <bedrocktools/sdk/Offsets.hpp>
-#include <chrono>
+#include "sdk/network/ConnectionLatency.hpp"
 
-static void (*_update_orig)(void* _this);
-static PingCounterModule* g_pingMod = nullptr;
-static auto g_last_update_time = std::chrono::steady_clock::now();
-
-static void _update_hook(void* _this) {
-    if (_update_orig) {
-        _update_orig(_this);
-    }
-    
-    if (g_pingMod && g_pingMod->enabled) {
-        int avgPing = *(int*)((uintptr_t)_this + bedrocktools::sdk::offsets::RakNetConnector::mAvgPing);
-        if (avgPing >= 0) {
-            g_pingMod->m_ping = avgPing;
-            g_last_update_time = std::chrono::steady_clock::now();
-        }
-    }
-}
+#include <array>
+#include <span>
 
 static float calcTextWidth(const std::string& text, float size) {
     float width = 0;
@@ -34,74 +15,47 @@ static float calcTextWidth(const std::string& text, float size) {
     return width;
 }
 
-PingCounterModule::PingCounterModule() 
-    : Module("Ping Counter", "Displays the server ping on screen.") {
-    m_patched = false;
-    m_patchTarget = nullptr;
-    g_pingMod = this;
-}
-
-PingCounterModule::~PingCounterModule() {
-    if (g_pingMod == this) g_pingMod = nullptr;
-}
+PingCounterModule::PingCounterModule()
+    : Module("Ping Counter", "Displays the server ping on screen.") {}
 
 void PingCounterModule::onInit() {
-    if (m_patchTarget) return;
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RaknetUpdate);
-    if (addr != 0) {
-        m_patchTarget = (void*)addr;
-    }
-}
-
-void PingCounterModule::applyPatch() {
-    if (m_patched || !m_patchTarget) return;
-    bedrocktools::hooks::install(m_patchTarget, (void*)_update_hook, (void**)&_update_orig);
-    m_patched = true;
+    bedrocktools::sdk::connectionLatency::initialize();
 }
 
 void PingCounterModule::onEnable() {
-    applyPatch();
+    bedrocktools::sdk::connectionLatency::setSampling(true);
 }
 
 void PingCounterModule::onDisable() {
+    bedrocktools::sdk::connectionLatency::setSampling(false);
 }
 
 void PingCounterModule::onFrame() {
     if (!enabled) return;
+    const int ping = bedrocktools::sdk::connectionLatency::currentPing();
+    const std::string text = ping >= 0 ? "Ping: " + std::to_string(ping) + " ms" : "Ping: --";
+    const float width = calcTextWidth(text, m_size) + 12.0f;
+    const float height = m_size + 8.0f;
+    std::array<PLModMenu_DrawCommand, 2> commands{};
+    auto& background = commands[0];
+    background.type = PL_DRAW_RECT_FILLED;
+    background.x = hudPosX;
+    background.y = hudPosY;
+    background.w = width;
+    background.h = height;
+    background.color = static_cast<std::uint32_t>(m_backgroundOpacity * 255.0f) << 24;
 
-    std::string text = "Ping: " + std::to_string(m_ping) + " ms";
+    auto& label = commands[1];
+    label.type = PL_DRAW_TEXT;
+    label.x = hudPosX;
+    label.y = hudPosY;
+    label.w = width;
+    label.h = height;
+    label.color = 0xFFFFFFFF;
+    label.size = m_size;
+    label.text = text.c_str();
 
-    std::vector<PLModMenu_DrawCommand> cmds;
-    
-    float boxW = calcTextWidth(text, m_size) + 12.0f; 
-    float boxH = m_size + 8.0f;
-    float boxX = hudPosX;
-    float boxY = hudPosY;
-
-    if (m_background) {
-        PLModMenu_DrawCommand bgCmd = {};
-        bgCmd.type = PL_DRAW_RECT_FILLED;
-        bgCmd.x = boxX;
-        bgCmd.y = boxY;
-        bgCmd.w = boxW;
-        bgCmd.h = boxH;
-        int alpha = (int)(m_backgroundOpacity * 255.0f);
-        bgCmd.color = (alpha << 24) | 0x000000;
-        cmds.push_back(bgCmd);
-    }
-
-    PLModMenu_DrawCommand txtCmd = {};
-    txtCmd.type = PL_DRAW_TEXT;
-    txtCmd.x = boxX; 
-    txtCmd.y = boxY;
-    txtCmd.w = boxW;
-    txtCmd.h = boxH;
-    txtCmd.color = 0xFFFFFFFF; 
-    txtCmd.size = m_size;
-    txtCmd.text = text.c_str();
-    cmds.push_back(txtCmd);
-
-    submitDrawCommands(moduleId, cmds);
+    pl::modmenu::submitDrawCommands(moduleId, std::span{commands}.subspan(m_background ? 0 : 1));
 }
 
 void PingCounterModule::loadConfig(const nlohmann::json& j) {

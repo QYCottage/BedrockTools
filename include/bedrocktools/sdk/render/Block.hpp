@@ -8,6 +8,7 @@ namespace bedrocktools::sdk {
 
 class Block {
 public:
+    std::uint8_t lightEmission() const { return field<std::uint8_t>(this, offsets::Block::mLightEmission); }
     void* blockType() const { return field<void*>(this, offsets::Block::mBlockType); }
 
     const std::string* fullName() const {

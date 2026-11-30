@@ -18,20 +18,28 @@ add_requires("glm")
 add_requires("entt")
 add_requires("fmt")
 
+target("BedrockToolsSDK")
+    set_kind("headeronly")
+    add_headerfiles("include/(bedrocktools/**.hpp)")
+    add_includedirs("include", {public = true})
+    add_packages("entt", {public = true})
+    add_defines("ENTT_PACKED_PAGE=128", "ENTT_SPARSE_PAGE=2048", {public = true})
+
 target("BedrockTools")
     set_kind("shared")
     set_languages("c++20")
     set_strip("all")
-    add_files("src/main.cpp", "src/core/**.cpp", "src/config/*.cpp", "src/launcher/*.cpp", "src/modules/**.cpp")
-    add_includedirs("include", {public = true})
+    add_deps("BedrockToolsSDK", {public = true})
+    add_files("src/main.cpp", "src/core/**.cpp", "src/sdk/**.cpp", "src/config/*.cpp", "src/launcher/*.cpp", "src/modules/**.cpp")
     add_includedirs("src", "third_party")
-    add_packages("preloader", "nlohmann_json", "glm", "entt", "fmt")
-    add_defines("ENTT_PACKED_PAGE=128", "ENTT_SPARSE_PAGE=2048", {public = true})
+    add_packages("preloader", "nlohmann_json", "glm", "fmt")
 
     if is_plat("android") then
+        set_runtimes("c++_shared")
         add_cxflags("-fPIC", "-O2", "-ffunction-sections", "-fdata-sections", "-fexceptions", "-w")
         add_cxxflags("-fno-rtti")
-        add_shflags("-Wl,--gc-sections", "-Wl,--hash-style=gnu", "-Wl,-z,max-page-size=16384")
+        add_shflags("-Wl,--gc-sections", "-Wl,--hash-style=gnu", "-Wl,-z,max-page-size=16384",
+                    "-Wl,-soname,libBedrockTools.so")
         add_links("android", "log", "EGL", "GLESv3", "GLESv2")
     end
 

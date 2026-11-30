@@ -6,7 +6,7 @@ namespace bedrocktools::sdk::offsets {
 
 namespace VTable {
 inline constexpr std::size_t ClientInstance_getRegion = 30;
-inline constexpr std::size_t BlockSource_getDimensionId = 18;
+inline constexpr std::size_t BlockSource_getDimensionId = 19;
 inline constexpr std::size_t RenderMaterialGroup_getMaterial = 2;
 inline constexpr std::size_t HoverTextRendererRenderHoverBox = 17;
 inline constexpr std::size_t MinecraftUIRenderContextGetLineLength = 2;

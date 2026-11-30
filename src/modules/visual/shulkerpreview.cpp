@@ -1,5 +1,3 @@
-// Shulker preview module — thanks to Kashifro
-// GitHub: https://github.com/Kashifro
 
 #include "shulkerpreview.hpp"
 #include "core/PreviewSelection.hpp"
@@ -192,7 +190,7 @@ struct ShulkerSlotCache {
     bool valid;
     bool constructed;
     bool enchanted;
-    int bundleWeight; // 0..64 for bundles, -1 = not a bundle
+    int bundleWeight;
 };
 
 struct CachedUiTextures {
@@ -332,7 +330,6 @@ bool readIntTag(void* compound, const char (&key)[N], int& output) {
     }
 }
 
-// tag -> bundle_weight (0..64), -1 if not a bundle
 int readBundleWeight(void* itemTag) {
     if (!itemTag) return -1;
     void* tagCompound = getCompoundTag(itemTag, "tag");

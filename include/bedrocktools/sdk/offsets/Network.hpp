@@ -9,6 +9,16 @@ namespace RakNetConnector {
 inline constexpr std::size_t mAvgPing = 0x108;
 }
 
+namespace RakNetNetworkPeer {
+inline constexpr std::size_t mCurrentPing = 0x104;
+inline constexpr std::size_t mAveragePing = 0x108;
+}
+
+namespace WebRTCNetworkPeer {
+inline constexpr std::size_t mCurrentPing = 0x60;
+inline constexpr std::size_t mPingSamples = 0xA0;
+}
+
 namespace Packet {
 inline constexpr std::size_t Size = 0x30;
 inline constexpr std::size_t mHandlerDispatcher = 0x20;

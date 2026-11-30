@@ -3,6 +3,7 @@
 #include "core/memory/Hooks.hpp"
 #include "modules/ModuleRegistry.hpp"
 
+#include <bedrocktools/sdk/world/ActorEquipment.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
@@ -18,13 +19,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-struct ActorEquipmentComponent {
-    void* hand;
-    void* armorContainer;
-};
-
-static_assert(sizeof(ActorEquipmentComponent) == 0x10);
 
 namespace {
 
@@ -256,15 +250,15 @@ void setHudOpacity(void* context, float opacity) {
     if (!context) return;
     void* screenContext = *reinterpret_cast<void**>(reinterpret_cast<std::byte*>(context) + bedrocktools::sdk::offsets::ShulkerPreview::MinecraftUIRenderContextScreenContext);
     if (!screenContext) return;
-    auto* constantBuffers = *reinterpret_cast<std::byte**>(reinterpret_cast<std::byte*>(screenContext) + 0x20);
+    auto* constantBuffers = *reinterpret_cast<std::byte**>(reinterpret_cast<std::byte*>(screenContext) + bedrocktools::sdk::offsets::ScreenContext::mActorShaderConstants);
     if (!constantBuffers) return;
-    auto* shaderConstantBuffer = *reinterpret_cast<std::byte**>(constantBuffers + 0x150);
+    auto* shaderConstantBuffer = *reinterpret_cast<std::byte**>(constantBuffers + bedrocktools::sdk::offsets::ActorShaderConstants::mHudOpacity);
     if (!shaderConstantBuffer) return;
-    auto* opacityPtr = *reinterpret_cast<float**>(shaderConstantBuffer + 0x30);
+    auto* opacityPtr = *reinterpret_cast<float**>(shaderConstantBuffer + bedrocktools::sdk::offsets::ShaderConstant::mData);
     if (!opacityPtr) return;
     if (*opacityPtr != opacity) {
         *opacityPtr = opacity;
-        *reinterpret_cast<std::uint8_t*>(shaderConstantBuffer + 0x29) = 1;
+        *reinterpret_cast<std::uint8_t*>(shaderConstantBuffer + bedrocktools::sdk::offsets::ShaderConstant::mDirty) = 1;
     }
 }
 

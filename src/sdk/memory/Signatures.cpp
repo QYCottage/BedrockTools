@@ -162,6 +162,12 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::NoDisconnectAppSuspend, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 F3 03 00 AA ? ? ? 91 ? ? ? F9 41 03 80 52 42 05 80 52 ? ? ? F8 ? ? ? ? ? ? ? 91 ? ? ? ?"},
     SignatureDefinition{SignatureId::NoDisconnectAppResume, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 54 D0 3B D5 F3 03 00 AA ? ? ? 91 ? ? ? F9 41 03 80 52 A2 05 80 52 ? ? ? F8 ? ? ? ? ? ? ? 91 ? ? ? ?"},
     SignatureDefinition{SignatureId::NoDisconnectTrimMemory, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 ? ? ? F9 49 01 80 52 ? ? ? 91 22 00 80 52 ? ? ? F9 ? ? ? F9 E9 13 00 39 ? ? ? B9 ? ? ? ?"},
+    SignatureDefinition{SignatureId::TessellatorSetPostTransformOffset, "00 CC 01 BD 01 D0 01 BD 02 D4 01 BD C0 03 5F D6 03 CC 41 BD 04 D0 41 BD 05 D4 41 BD 60 28 20 1E"},
+    SignatureDefinition{SignatureId::RenderChunkCoordinatorSetDirty, "FF 03 03 D1 FD 7B 06 A9 FC 6F 07 A9 FA 67 08 A9 F8 5F 09 A9 F6 57 0A A9 F4 4F 0B A9 FD 83 01 91 48 D0 3B D5 E8 07 00 F9 08 15 40 F9 A8 83 1F F8 29 28 40 29 2B 08 40 B9 4C 08 40 B9 A0 83 1D F8 35 7D 04 13"},
+    SignatureDefinition{SignatureId::RenderChunkCoordinatorOnBlockChanged, "", "22RenderChunkCoordinator", 5},
+    SignatureDefinition{SignatureId::RenderChunkCoordinatorOnSubChunkLoaded, "", "22RenderChunkCoordinator", 23},
+    SignatureDefinition{SignatureId::WebRTCNetworkPeerUpdate, "", "17WebRTCNetworkPeer", 4},
+    SignatureDefinition{SignatureId::NetworkSystemOnNewOutgoingConnection, "", "13NetworkSystem", 3},
 }};
 }
 

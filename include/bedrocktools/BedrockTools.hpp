@@ -13,6 +13,7 @@
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <bedrocktools/sdk/client/ClientInstance.hpp>
 #include <bedrocktools/sdk/network/Packet.hpp>
+#include <bedrocktools/sdk/network/NetworkPeer.hpp>
 #include <bedrocktools/sdk/render/Block.hpp>
 #include <bedrocktools/sdk/render/BlockTessellator.hpp>
 #include <bedrocktools/sdk/render/LevelRenderer.hpp>
@@ -22,5 +23,6 @@
 #include <bedrocktools/sdk/world/Weather.hpp>
 #include <bedrocktools/sdk/world/Actor.hpp>
 #include <bedrocktools/sdk/world/BlockSource.hpp>
+#include <bedrocktools/sdk/world/Chunk.hpp>
 #include <bedrocktools/sdk/world/Dimension.hpp>
 #include <bedrocktools/sdk/world/Level.hpp>

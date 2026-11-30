@@ -40,7 +40,8 @@ private:
 
 void* dlopenDetour(const char* filename, int flags) {
     void* handle = dlopenOriginal ? dlopenOriginal(filename, flags) : nullptr;
-    if (handle && filename && std::strstr(filename, "libminecraftpe.so") && !resolvingFromDlopen) {
+    if (handle && filename && !(flags & RTLD_NOLOAD) && !resolvingFromDlopen
+        && std::strstr(filename, "libminecraftpe.so")) {
         Runtime::get().minecraftLoaded();
     }
     return handle;

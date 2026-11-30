@@ -28,6 +28,7 @@ inline constexpr std::size_t mDirty = 0x10;
 
 namespace ActorShaderConstants {
 inline constexpr std::size_t mGlintColor = 0xF8;
+inline constexpr std::size_t mHudOpacity = 0x150;
 }
 
 namespace ShaderConstant {
@@ -73,6 +74,7 @@ inline constexpr std::size_t mCurrentShapeBB = 0x5F0;
 }
 
 namespace Tessellator {
+inline constexpr std::size_t mMeshData = 0x8;
 inline constexpr std::size_t mTextureU = 0x18C;
 inline constexpr std::size_t mTextureV = 0x190;
 inline constexpr std::size_t mNextColor = 0x1B0;
@@ -81,6 +83,24 @@ inline constexpr std::size_t mNextColorSet = 0x1B4;
 
 namespace BlockGraphics {
 inline constexpr std::size_t mBlockShape = 0x10;
+}
+
+namespace OverlayMesh {
+inline constexpr std::size_t RenderMeshDataSize = 0x58;
+}
+
+namespace MeshData {
+inline constexpr std::size_t mPositions = 0x8;
+inline constexpr std::size_t mColors = 0x68;
+}
+
+namespace RenderChunkBuilder {
+inline constexpr std::size_t mBlockTessellator = 0x10;
+inline constexpr std::size_t mTessellator = 0x2B0;
+}
+
+namespace RenderChunkGeometry {
+inline constexpr std::size_t mPosition = 0x38;
 }
 
 namespace Block {
@@ -137,6 +157,7 @@ inline constexpr std::size_t mValuePointer = 0x18;
 
 namespace RenderChunkCoordinator {
 inline constexpr std::size_t MaxNodes = 64;
+inline constexpr std::size_t mDimensionId = 0x68;
 }
 
 namespace CameraComponent {

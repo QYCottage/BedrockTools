@@ -2,17 +2,25 @@
 #include <bedrocktools/memory/Signatures.hpp>
 #include "core/memory/Hooks.hpp"
 #include "core/RenderState.hpp"
+#include "core/GameHooks.hpp"
+#include <bedrocktools/sdk/client/ClientInstance.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
-#include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <new>
 #include <string>
 #include <cstring>
 #include <vector>
 
-struct BlockPos {
-    int x, y, z;
-};
+using bedrocktools::sdk::BlockPos;
+using bedrocktools::sdk::ClientInstance;
+using bedrocktools::sdk::Level;
+using bedrocktools::sdk::Player;
+using bedrocktools::sdk::Vec3;
 
 
 typedef void (*Tessellator_begin_t)(void* tessellator, void* debugCallback, int primitiveMode, int vertexCount, int noIndices);
@@ -120,17 +128,9 @@ static uintptr_t    s_renderMaterialGroup = 0;
 
 static void (*_renderLevel_orig)(void* _this, void* screenContext, void* a3);
 
-static bedrocktools::sdk::Vec3 g_playerPos = {0.f, 0.f, 0.f};
-static void* g_localPlayer = nullptr;
-
-static void s_lightOverlayTickCallback(void* _this) {
-    if (!g_lightOverlayMod || !g_lightOverlayMod->enabled) return;
-    g_localPlayer = _this;
-    uintptr_t svc = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mStateVectorComponent);
-    if (svc != 0) {
-        g_playerPos = *(bedrocktools::sdk::Vec3*)svc;
-    }
-}
+using GetPlayerFn = Player* (*)(ClientInstance*);
+static GetPlayerFn s_getPlayer = nullptr;
+static std::atomic_bool s_resetOverlay{true};
 
 static MaterialPtr getMaterial(const char* name) {
     if (!s_renderMaterialGroup) return {};
@@ -159,8 +159,8 @@ static void drawDigit(void* tessellator, int digit, bedrocktools::sdk::Vec3 cent
         s_tessVertex(tessellator, p2.x, p2.y, p2.z);
     };
 
-    float hw = 0.3f; 
-    float hh = 0.4f; 
+    float hw = 0.3f;
+    float hh = 0.4f;
 
     switch (digit) {
         case 0:
@@ -168,12 +168,12 @@ static void drawDigit(void* tessellator, int digit, bedrocktools::sdk::Vec3 cent
             emitLine( hw, -hh,  hw,  hh);
             emitLine( hw,  hh, -hw,  hh);
             emitLine(-hw,  hh, -hw, -hh);
-            emitLine(-hw, -hh,  hw,  hh); 
+            emitLine(-hw, -hh,  hw,  hh);
             break;
         case 1:
-            emitLine( 0.0f, -hh,  0.0f,  hh);         
-            emitLine(-hw, -hh,  hw, -hh);             
-            emitLine( 0.0f,  hh, -hw, 0.5f * hh);     
+            emitLine( 0.0f, -hh,  0.0f,  hh);
+            emitLine(-hw, -hh,  hw, -hh);
+            emitLine( 0.0f,  hh, -hw, 0.5f * hh);
             break;
         case 2:
             emitLine(-hw,  hh,  hw,  hh);
@@ -209,7 +209,7 @@ static void drawDigit(void* tessellator, int digit, bedrocktools::sdk::Vec3 cent
             break;
         case 7:
             emitLine(-hw,  hh,  hw,  hh);
-            emitLine( hw,  hh, -hw, -hh); 
+            emitLine( hw,  hh, -hw, -hh);
             break;
         case 8:
             emitLine(-hw, -hh,  hw, -hh);
@@ -244,130 +244,232 @@ static void drawNumber(void* tessellator, int number, bedrocktools::sdk::Vec3 ce
     }
 }
 
-static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
-    if (!g_lightOverlayMod || !g_lightOverlayMod->enabled) {
-        if (_renderLevel_orig) _renderLevel_orig(_this, screenContext, a3);
-        return;
+namespace {
+
+using OverlayClock = std::chrono::steady_clock;
+
+struct FaceLayout {
+    BlockPos offset;
+    Vec3 center;
+    Vec3 right;
+    Vec3 up;
+};
+
+constexpr std::array<FaceLayout, 6> faceLayouts{{
+    {{0, 1, 0}, {0.5f, 1.05f, 0.5f}, {1, 0, 0}, {0, 0, -1}},
+    {{0, -1, 0}, {0.5f, -0.05f, 0.5f}, {1, 0, 0}, {0, 0, 1}},
+    {{1, 0, 0}, {1.05f, 0.5f, 0.5f}, {0, 0, -1}, {0, 1, 0}},
+    {{-1, 0, 0}, {-0.05f, 0.5f, 0.5f}, {0, 0, 1}, {0, 1, 0}},
+    {{0, 0, 1}, {0.5f, 0.5f, 1.05f}, {1, 0, 0}, {0, 1, 0}},
+    {{0, 0, -1}, {0.5f, 0.5f, -0.05f}, {-1, 0, 0}, {0, 1, 0}}
+}};
+
+struct OverlayFace {
+    BlockPos position;
+    std::uint8_t side;
+    std::uint8_t light;
+};
+
+struct ScanSettings {
+    int horizontal;
+    int vertical;
+    bool onlyTopFace;
+    bool onlySolid;
+    bool operator==(const ScanSettings&) const = default;
+};
+
+class LightScan {
+public:
+    void update(void* region, const Level* level, BlockPos center, ScanSettings next) {
+        const bool reset = s_resetOverlay.exchange(false, std::memory_order_acq_rel);
+        if (reset || region != source || level != world || next != settings) {
+            source = region;
+            world = level;
+            settings = next;
+            visible.clear();
+            scanning = false;
+            refresh = {};
+        }
+
+        const auto now = OverlayClock::now();
+        const int horizontalMove = std::max(std::abs(center.x - anchor.x), std::abs(center.z - anchor.z));
+        const int verticalMove = std::abs(center.y - anchor.y);
+        if ((!scanning && (now >= refresh || horizontalMove || verticalMove))
+            || (scanning && (horizontalMove > std::max(2, settings.horizontal / 2)
+                             || verticalMove > std::max(2, settings.vertical / 2)))) {
+            begin(center);
+        }
+        if (!scanning) return;
+
+        const auto deadline = now + std::chrono::microseconds{800};
+        const auto stop = std::min(total, cursor + 2048);
+        const int innerWidth = width - 2;
+        while (cursor < stop) {
+            const auto batchEnd = std::min(stop, cursor + 128);
+            for (; cursor < batchEnd; ++cursor) {
+                const int x = cursor % innerWidth + 1;
+                const int z = (cursor / innerWidth) % innerWidth + 1;
+                const int y = cursor / (innerWidth * innerWidth) + 1;
+                examine(x, y, z);
+            }
+            if (OverlayClock::now() >= deadline) break;
+        }
+        if (cursor != total) return;
+        visible.swap(inProgress);
+        scanning = false;
+        refresh = now + std::chrono::milliseconds{240};
     }
 
-    if (!g_localPlayer) {
-        
-    } else if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) {
-        
-    } else if (!s_getBrightness || !s_isSolidBlockingBlock) {
-        
-    } else {
-        uintptr_t tessellatorPtr = *(uintptr_t*)((uintptr_t)screenContext + bedrocktools::sdk::offsets::ScreenContext::mTessellator);
-        if (tessellatorPtr && tessellatorPtr >= 0x1000) {
-            void* tessellator = (void*)tessellatorPtr;
+    const std::vector<OverlayFace>& faces() const { return visible; }
 
-            uintptr_t lrpPtr = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::LevelRenderer::mLevelRendererPlayer);
-            if (lrpPtr && lrpPtr >= 0x1000) {
-                float camX = *(float*)(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos);
-                float camY = *(float*)(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos + 4);
-                float camZ = *(float*)(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos + 8);
+private:
+    void begin(BlockPos center) {
+        anchor = center;
+        width = settings.horizontal * 2 + 3;
+        height = settings.vertical * 2 + 3;
+        origin = center + BlockPos{-settings.horizontal - 1, -settings.vertical - 1, -settings.horizontal - 1};
+        total = (width - 2) * (width - 2) * (height - 2);
+        solid.assign(width * width * height, -1);
+        light.assign(solid.size(), -1);
+        inProgress.clear();
+        air = !settings.onlySolid && s_getBlock ? s_getBlock(source, {0, 32767, 0}) : nullptr;
+        cursor = 0;
+        scanning = true;
+    }
 
-                ensureMaterials();
+    std::size_t at(int x, int y, int z) const { return (y * width + z) * width + x; }
 
-                void* matOutline = s_matSelection ? (void*)&s_matSelection : (void*)(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mSelectionOverlayMaterial);
-                
-                bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
-                if (shaderColor) {
+    bool solidAt(std::size_t index, const BlockPos& position) {
+        auto& cached = solid[index];
+        if (cached < 0) cached = s_isSolidBlockingBlock(source, position);
+        return cached != 0;
+    }
 
-                    uintptr_t dimension = *(uintptr_t*)((uintptr_t)g_localPlayer + bedrocktools::sdk::offsets::Actor::mDimension);
-                    if (dimension) {
-                        uintptr_t blockSource = *(uintptr_t*)(dimension + bedrocktools::sdk::offsets::Dimension::mBlockSource);
-                        if (blockSource) {
-                            void* region = (void*)blockSource;
+    void examine(int x, int y, int z) {
+        const auto position = origin + BlockPos{x, y, z};
+        if (settings.onlySolid) {
+            if (!solidAt(at(x, y, z), position)) return;
+        } else {
+            if (!s_getBlock) return;
+            if (s_getBlock(source, position) == air) return;
+        }
 
-                            int rx = g_lightOverlayMod->radiusHorizontal;
-                            int ry = g_lightOverlayMod->radiusVertical;
-                            int rz = g_lightOverlayMod->radiusHorizontal;
-                            
-                            BlockPos playerPos = {(int)std::floor(g_playerPos.x), (int)std::floor(g_playerPos.y), (int)std::floor(g_playerPos.z)};
-
-                            s_tessBegin(tessellator, nullptr, 4 , 0, 0);
-
-                            for (int x = -rx; x <= rx; ++x) {
-                                for (int y = -ry; y <= ry; ++y) {
-                                    for (int z = -rz; z <= rz; ++z) {
-                                        BlockPos bp = {playerPos.x + x, playerPos.y + y, playerPos.z + z};
-                                        static const void* s_airBlock = nullptr;
-                                        if (!s_airBlock) {
-                                            s_airBlock = s_getBlock(region, {0, 32767, 0});
-                                        }
-
-                                        if (g_lightOverlayMod->onlySolidBlocks) {
-                                            if (!s_isSolidBlockingBlock(region, bp)) continue;
-                                        } else {
-                                            if (s_getBlock(region, bp) == s_airBlock) continue;
-                                        }
-
-                                        struct FaceData {
-                                            BlockPos offset;
-                                            bedrocktools::sdk::Vec3 centerOffset;
-                                            bedrocktools::sdk::Vec3 right;
-                                            bedrocktools::sdk::Vec3 up;
-                                            bool shouldCheck;
-                                        };
-
-                                        FaceData faces[6] = {
-                                            { { 0,  1,  0}, { 0.5f, 1.05f, 0.5f}, { 1, 0, 0}, {0, 0, -1}, true }, 
-                                            { { 0, -1,  0}, { 0.5f,-0.05f, 0.5f}, { 1, 0, 0}, {0, 0, 1}, !g_lightOverlayMod->onlyTopFace }, 
-                                            { { 1,  0,  0}, { 1.05f, 0.5f, 0.5f}, { 0, 0,-1}, {0, 1, 0}, !g_lightOverlayMod->onlyTopFace }, 
-                                            { {-1,  0,  0}, {-0.05f, 0.5f, 0.5f}, { 0, 0, 1}, {0, 1, 0}, !g_lightOverlayMod->onlyTopFace }, 
-                                            { { 0,  0,  1}, { 0.5f, 0.5f, 1.05f}, { 1, 0, 0}, {0, 1, 0}, !g_lightOverlayMod->onlyTopFace }, 
-                                            { { 0,  0, -1}, { 0.5f, 0.5f,-0.05f}, {-1, 0, 0}, {0, 1, 0}, !g_lightOverlayMod->onlyTopFace }  
-                                        };
-
-                                        for (int f = 0; f < 6; ++f) {
-                                            if (!faces[f].shouldCheck) continue;
-
-                                            BlockPos np = {bp.x + faces[f].offset.x, bp.y + faces[f].offset.y, bp.z + faces[f].offset.z};
-                                            if (!s_isSolidBlockingBlock(region, np)) {
-                                                int lightLevel = std::round(s_getBrightness(region, np) * 15.0f);
-                                                
-                                                uint32_t col = (lightLevel <= g_lightOverlayMod->dangerThreshold) 
-                                                    ? g_lightOverlayMod->dangerColor 
-                                                    : g_lightOverlayMod->safeColor;
-
-                                                float r = ((col >> 16) & 0xFF) / 255.0f;
-                                                float g = ((col >>  8) & 0xFF) / 255.0f;
-                                                float b = ((col      ) & 0xFF) / 255.0f;
-                                                float a = ((col >> 24) & 0xFF) / 255.0f;
-                                                
-                                                s_tessColor(tessellator, r, g, b, a);
-
-                                                bedrocktools::sdk::Vec3 centerOrigin = {bp.x + faces[f].centerOffset.x, bp.y + faces[f].centerOffset.y, bp.z + faces[f].centerOffset.z};
-                                                centerOrigin.x -= camX;
-                                                centerOrigin.y -= camY;
-                                                centerOrigin.z -= camZ;
-
-                                                drawNumber(tessellator, lightLevel, centerOrigin, faces[f].right, faces[f].up, 0.4f);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            char pad[0x58];
-                            memset(pad, 0, sizeof(pad));
-                            s_renderMesh(screenContext, tessellator, matOutline, pad);
-                        }
-                    }
-                    
-                }
+        const std::size_t faces = settings.onlyTopFace ? 1 : faceLayouts.size();
+        for (std::size_t side = 0; side < faces; ++side) {
+            const auto offset = faceLayouts[side].offset;
+            const auto adjacent = position + offset;
+            const auto index = at(x + offset.x, y + offset.y, z + offset.z);
+            if (solidAt(index, adjacent)) continue;
+            auto& brightness = light[index];
+            if (brightness < 0) {
+                const float value = s_getBrightness(source, adjacent);
+                brightness = std::isfinite(value) ? std::lround(std::clamp(value, 0.0f, 1.0f) * 15.0f) : 0;
             }
+            inProgress.push_back({position, static_cast<std::uint8_t>(side), static_cast<std::uint8_t>(brightness)});
         }
     }
 
-    if (_renderLevel_orig) {
-        _renderLevel_orig(_this, screenContext, a3);
+    void* source = nullptr;
+    const Level* world = nullptr;
+    const void* air = nullptr;
+    ScanSettings settings{};
+    OverlayClock::time_point refresh{};
+    BlockPos anchor{};
+    BlockPos origin{};
+    int width = 0;
+    int height = 0;
+    int cursor = 0;
+    int total = 0;
+    bool scanning = false;
+    std::vector<std::int8_t> solid;
+    std::vector<std::int8_t> light;
+    std::vector<OverlayFace> visible;
+    std::vector<OverlayFace> inProgress;
+};
+
+thread_local LightScan overlayScan;
+
+void renderOverlay(void* levelRenderer, void* screenContext) {
+    if (!screenContext || !s_getPlayer || !s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh
+        || !s_getBrightness || !s_isSolidBlockingBlock) return;
+
+    auto* client = static_cast<ClientInstance*>(bedrocktools::core::gamehooks::clientInstance());
+    if (!client || client->levelRenderer() != levelRenderer) return;
+    auto* player = s_getPlayer(client);
+    auto* region = client->region();
+    auto* renderer = client->levelRenderer()->playerRenderer();
+    if (!player || !region || !renderer) {
+        s_resetOverlay.store(true, std::memory_order_release);
+        return;
     }
+    const auto playerPosition = player->position();
+    if (!std::isfinite(playerPosition.x) || !std::isfinite(playerPosition.y) || !std::isfinite(playerPosition.z)) return;
+    const BlockPos playerBlock{static_cast<int>(std::floor(playerPosition.x)), static_cast<int>(std::floor(playerPosition.y)),
+                               static_cast<int>(std::floor(playerPosition.z))};
+
+    const ScanSettings settings{
+        std::clamp(g_lightOverlayMod->radiusHorizontal, 0, 64),
+        std::clamp(g_lightOverlayMod->radiusVertical, 0, 32),
+        g_lightOverlayMod->onlyTopFace,
+        g_lightOverlayMod->onlySolidBlocks
+    };
+    overlayScan.update(region, player->level(), playerBlock, settings);
+    if (overlayScan.faces().empty()) return;
+
+    using bedrocktools::sdk::field;
+    using namespace bedrocktools::sdk::offsets;
+    auto* tessellator = field<void*>(screenContext, ScreenContext::mTessellator);
+    if (!tessellator) return;
+    const Vec3 camera = field<Vec3>(renderer, LevelRendererPlayer::mCamPos);
+    bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
+    if (!shaderColor) return;
+    ensureMaterials();
+    auto* material = s_matSelection ? static_cast<void*>(&s_matSelection)
+        : reinterpret_cast<std::byte*>(renderer) + LevelRendererPlayer::mSelectionOverlayMaterial;
+
+    s_tessBegin(tessellator, nullptr, 4, 0, 0);
+    std::uint32_t currentColor = 0;
+    bool hasColor = false;
+    for (const auto& face : overlayScan.faces()) {
+        const auto& block = face.position;
+        if (std::abs(block.x - playerBlock.x) > settings.horizontal
+            || std::abs(block.y - playerBlock.y) > settings.vertical
+            || std::abs(block.z - playerBlock.z) > settings.horizontal) continue;
+
+        const auto color = face.light <= g_lightOverlayMod->dangerThreshold
+            ? g_lightOverlayMod->dangerColor : g_lightOverlayMod->safeColor;
+        if (!hasColor || currentColor != color) {
+            currentColor = color;
+            hasColor = true;
+            s_tessColor(tessellator, ((color >> 16) & 255) / 255.0f, ((color >> 8) & 255) / 255.0f,
+                        (color & 255) / 255.0f, (color >> 24) / 255.0f);
+        }
+
+        const auto& layout = faceLayouts[face.side];
+        const Vec3 center{block.x + layout.center.x - camera.x, block.y + layout.center.y - camera.y,
+                          block.z + layout.center.z - camera.z};
+        drawNumber(tessellator, face.light, center, layout.right, layout.up, 0.4f);
+    }
+    std::array<char, OverlayMesh::RenderMeshDataSize> pad{};
+    s_renderMesh(screenContext, tessellator, material, pad.data());
+}
+
+}
+
+static void _renderLevel_hook(void* levelRenderer, void* screenContext, void* extra) {
+    if (g_lightOverlayMod && g_lightOverlayMod->enabled) {
+        try {
+            renderOverlay(levelRenderer, screenContext);
+        } catch (const std::bad_alloc&) {
+            s_resetOverlay.store(true, std::memory_order_release);
+        }
+    }
+    _renderLevel_orig(levelRenderer, screenContext, extra);
 }
 
 LightOverlayModule::LightOverlayModule()
     : Module("Light Overlay", "Displays the light level of blocks on their faces.") {
-    
+
     showInMenu = true;
     m_patched = false;
     m_patchTarget = nullptr;
@@ -423,7 +525,8 @@ void LightOverlayModule::onInit() {
     uintptr_t isb = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceIsSolidBlockingBlock);
     if (isb) s_isSolidBlockingBlock = (BlockSource_isSolidBlockingBlock_t)isb;
 
-    bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_lightOverlayTickCallback(event.player); });
+    s_getPlayer = reinterpret_cast<GetPlayerFn>(
+        bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetLocalPlayer));
 }
 
 void LightOverlayModule::applyPatch() {
@@ -431,15 +534,16 @@ void LightOverlayModule::applyPatch() {
     if (!m_patchTarget) {
         return;
     }
-    bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig);
-    m_patched = true;
+    m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig) != nullptr;
 }
 
 void LightOverlayModule::onEnable() {
+    s_resetOverlay.store(true, std::memory_order_release);
     applyPatch();
 }
 
 void LightOverlayModule::onDisable() {
+    s_resetOverlay.store(true, std::memory_order_release);
 }
 
 void LightOverlayModule::loadConfig(const nlohmann::json& j) {
@@ -449,7 +553,7 @@ void LightOverlayModule::loadConfig(const nlohmann::json& j) {
     onlyTopFace = j.value("onlyTopFace", onlyTopFace);
     onlySolidBlocks = j.value("onlySolidBlocks", onlySolidBlocks);
     dangerThreshold = j.value("dangerThreshold", dangerThreshold);
-    
+
     auto parseColor = [&](const std::string& key, uint32_t& outColor) {
         if (j.contains(key)) {
             std::string hexStr = j[key].get<std::string>();

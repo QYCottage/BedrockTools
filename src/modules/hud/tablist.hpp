@@ -1,13 +1,15 @@
 #pragma once
 
-// Tablist module — thanks to Kashifro
-// GitHub: https://github.com/Kashifro
 
 #include "../Module.hpp"
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+using TablistHeadPixels = std::array<std::uint8_t, 8 * 8 * 4>;
 
 struct TablistPlayerInfo {
     std::string name;
@@ -43,6 +45,7 @@ public:
 private:
     std::mutex m_mutex;
     std::vector<TablistPlayerInfo> m_players;
+    std::unordered_map<std::string, TablistHeadPixels> m_uploadedHeads;
     int m_refreshTicks = 20;
     static TablistModule* s_instance;
 };

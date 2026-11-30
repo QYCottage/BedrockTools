@@ -1,0 +1,58 @@
+#include "TerrainBuild.hpp"
+
+#include "memory/Hooks.hpp"
+#include <bedrocktools/memory/Signatures.hpp>
+#include <mutex>
+#include <utility>
+
+namespace bedrocktools::core::terrain {
+namespace {
+
+using BuildFn = void (*)(sdk::RenderChunkBuilder*, const sdk::RenderChunkGeometry*, bool, int, bool, const void*);
+using SetAllDirtyFn = void (*)(sdk::RenderChunkCoordinator*, bool, bool);
+
+hooks::Handle buildHook = nullptr;
+BuildFn buildOriginal = nullptr;
+SetAllDirtyFn setAllDirty = nullptr;
+std::mutex installMutex;
+thread_local const Build* activeBuild = nullptr;
+
+class ScopedBuild {
+public:
+    explicit ScopedBuild(const Build* build) : previous(std::exchange(activeBuild, build)) {}
+    ~ScopedBuild() { activeBuild = previous; }
+
+private:
+    const Build* previous;
+};
+
+void buildDetour(sdk::RenderChunkBuilder* builder, const sdk::RenderChunkGeometry* geometry,
+                 bool transparentLeaves, int lightingType, bool forExport, const void* capabilities) {
+    const Build build{builder, geometry};
+    const ScopedBuild scope(forExport || !builder || !geometry ? nullptr : &build);
+    buildOriginal(builder, geometry, transparentLeaves, lightingType, forExport, capabilities);
+}
+
+}
+
+bool install() {
+    std::scoped_lock lock(installMutex);
+    if (buildHook) return true;
+    const auto address = memory::resolve(memory::SignatureId::RenderChunkBuilderBuild);
+    setAllDirty = reinterpret_cast<SetAllDirtyFn>(memory::resolve(memory::SignatureId::RenderChunkCoordinatorSetAllDirty));
+    if (!address || !setAllDirty) return false;
+    buildHook = hooks::install(reinterpret_cast<void*>(address), reinterpret_cast<void*>(buildDetour),
+                               reinterpret_cast<void**>(&buildOriginal));
+    return buildHook != nullptr;
+}
+
+const Build* current() { return activeBuild; }
+
+bool invalidateAll(sdk::ClientInstance* client) {
+    auto* renderer = client ? client->levelRenderer() : nullptr;
+    return renderer && setAllDirty && renderer->forEachChunkCoordinator([](auto& coordinator) {
+        setAllDirty(&coordinator, true, false);
+    });
+}
+
+}

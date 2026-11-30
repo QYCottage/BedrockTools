@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <bedrocktools/sdk/input/EntityStorage.hpp>
 #include <bedrocktools/sdk/Types.hpp>
 #include <entt/entt.hpp>
 #include <array>
@@ -138,10 +139,15 @@ static_assert(sizeof(MoveInputState) == 0x10);
 static_assert(offsetof(MoveInputState, mAnalogMoveVector) == 0x4);
 static_assert(offsetof(MoveInputComponent, mRawInputState) == 0x10);
 static_assert(offsetof(MoveInputComponent, mMove) == 0x24);
-static_assert(offsetof(MoveInputComponent, mFlagValues) == 0x60);
-static_assert(sizeof(MoveInputComponent) == 0x64);
+static_assert(offsetof(MoveInputComponent, mCameraOrientation) == bedrocktools::sdk::offsets::MoveInput::mCameraOrientation);
+static_assert(offsetof(MoveInputComponent, mFlagValues) == bedrocktools::sdk::offsets::MoveInput::mFlags);
+static_assert(sizeof(MoveInputComponent) == bedrocktools::sdk::offsets::MoveInput::Size);
 
 namespace bedrocktools::sdk {
+
+inline MoveInputComponent* nativeMoveInputComponent(void* context) {
+    return EntityStorageView(context).component<MoveInputComponent>(offsets::MoveInput::ComponentId);
+}
 
 inline MoveInputComponent* moveInputComponent(void* actor) {
     if (!actor) return nullptr;

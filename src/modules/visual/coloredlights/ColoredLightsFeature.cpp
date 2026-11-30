@@ -1,913 +1,599 @@
 #include "ColoredLightsFeature.hpp"
-#include "../connectedglass.hpp"
 
+#include "core/TerrainBuild.hpp"
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
-#include <bedrocktools/sdk/Memory.hpp>
-#include <bedrocktools/sdk/Offsets.hpp>
-#include <bedrocktools/sdk/render/Block.hpp>
+#include <bedrocktools/sdk/world/Chunk.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <mutex>
-#include <optional>
-#include <string>
+#include <memory>
+#include <new>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace bedrocktools::feature::coloredlights {
 namespace {
 
-struct BlockPosRaw {
-    std::int32_t x;
-    std::int32_t y;
-    std::int32_t z;
+using sdk::Block;
+using sdk::BlockPos;
+using sdk::BlockSource;
+using sdk::Vec3;
+using memory::SignatureId;
+using Clock = std::chrono::steady_clock;
+
+enum class LightColor : std::uint8_t { Redstone, Soul, Sea, Warm, Purple, Green, Pale, Count };
+constexpr auto colorCount = static_cast<std::size_t>(LightColor::Count);
+constexpr std::array<std::uint32_t, colorCount - 1> defaultColors{
+    0xFF321F, 0x438DFF, 0x59D7FF, 0xFFB45C, 0xB970FF, 0x72F29A
 };
 
-struct Rgb {
-    float r = 1.0f;
-    float g = 1.0f;
-    float b = 1.0f;
+constexpr int sectionSize = 16;
+constexpr int gridStep = 2;
+constexpr int gridSide = sectionSize / gridStep + 1;
+constexpr int gridSize = gridSide * gridSide * gridSide;
+
+struct Lighting {
+    float strength;
+    float radiusScale;
+    bool throughWalls;
+    std::array<Vec3, colorCount> colors;
 };
 
-struct ColorRaw {
-    float r;
-    float g;
-    float b;
-    float a;
+struct Emitter {
+    int emission = 0;
+    LightColor color = LightColor::Warm;
+
+    bool operator==(const Emitter&) const = default;
 };
 
-struct ColoredSource {
-    BlockPosRaw position{};
-    Rgb color{};
-    float emission = 0.0f;
+struct LightSource {
+    BlockPos min{};
+    BlockPos max{};
+    Emitter emitter{};
 };
 
-struct PreparedSource {
-    ColoredSource source{};
-    float transmission = 1.0f;
+struct Blend {
+    float r = 0;
+    float g = 0;
+    float b = 0;
+    float amount = 0;
 };
 
-struct SourceCellKey {
-    void* region = nullptr;
-    int x = 0;
-    int y = 0;
-    int z = 0;
+struct LightSample {
+    float r = 0;
+    float g = 0;
+    float b = 0;
+    float weight = 0;
+    float saturation = 0;
 
-    bool operator==(const SourceCellKey& other) const {
-        return region == other.region && x == other.x && y == other.y && z == other.z;
+    void add(Vec3 color, float remaining, int emission, float transmission) {
+        const float contribution = remaining * transmission;
+        r += color.x * contribution;
+        g += color.y * contribution;
+        b += color.z * contribution;
+        weight += contribution;
+        saturation = std::max(saturation, contribution / static_cast<float>(emission));
+    }
+
+    Blend blend(float strength) const {
+        if (weight < 0.015f) return {};
+        const float amount = std::min(1.0f, saturation * strength);
+        const float scale = amount / weight;
+        return {r * scale, g * scale, b * scale, amount};
     }
 };
 
-struct SourceCellKeyHash {
-    std::size_t operator()(const SourceCellKey& key) const {
-        std::size_t value = std::hash<void*>{}(key.region);
-        const auto combine = [&value](int component) {
-            value ^= std::hash<int>{}(component) + 0x9E3779B9u + (value << 6) + (value >> 2);
-        };
-        combine(key.x);
-        combine(key.y);
-        combine(key.z);
-        return value;
-    }
+struct WallLight {
+    BlockPos position{};
+    Emitter emitter{};
+    float remaining = 0;
 };
 
-struct TintContext {
-    void* tessellator = nullptr;
-    const std::vector<PreparedSource>* sources = nullptr;
-    bool active = false;
-};
+struct WallSamples {
+    std::array<WallLight, 8> lights{};
+    std::size_t count = 0;
+    std::size_t weakest = 0;
 
-struct TintSample {
-    Rgb color{};
-    float amount = 0.0f;
-    bool active = false;
-};
-
-using TessellateBlockFn = bool (*)(
-    void*,
-    void*,
-    const void*,
-    const BlockPosRaw*,
-    std::uint64_t,
-    const void*
-);
-using TessellatorColorFn = void (*)(void*, float, float, float, float);
-using TessellatorColorObjectFn = void (*)(void*, const ColorRaw*);
-using TessellatorVertexFn = void (*)(void*, float, float, float);
-using RenderChunkBuilderBuildFn = void (*)(
-    void*,
-    void*,
-    bool,
-    std::int32_t,
-    bool,
-    const void*
-);
-using UseNewTessellationFn = bool (*)(const void*, bool);
-using BlockGraphicsForBlockFn = const void* (*)(const void*);
-using BlockSourceGetBlockFn = const void* (*)(void*, const BlockPosRaw*, std::int32_t);
-using BlockSourceIsSolidBlockingBlockFn = bool (*)(void*, const BlockPosRaw*);
-using BrightnessChangedFn = void (*)(void*, void*, const BlockPosRaw*);
-using SetAllDirtyFn = void (*)(void*, bool, bool);
-
-bedrocktools::hooks::Handle g_tessellateBlockHook = nullptr;
-bedrocktools::hooks::Handle g_colorHook = nullptr;
-bedrocktools::hooks::Handle g_colorObjectHook = nullptr;
-bedrocktools::hooks::Handle g_vertexHook = nullptr;
-bedrocktools::hooks::Handle g_useNewTessellationHook = nullptr;
-bedrocktools::hooks::Handle g_renderChunkBuilderBuildHook = nullptr;
-bedrocktools::hooks::Handle g_brightnessHook = nullptr;
-TessellateBlockFn g_tessellateBlockOriginal = nullptr;
-TessellatorColorFn g_colorOriginal = nullptr;
-TessellatorColorObjectFn g_colorObjectOriginal = nullptr;
-TessellatorVertexFn g_vertexOriginal = nullptr;
-UseNewTessellationFn g_useNewTessellationOriginal = nullptr;
-BlockGraphicsForBlockFn g_blockGraphicsForBlock = nullptr;
-RenderChunkBuilderBuildFn g_renderChunkBuilderBuildOriginal = nullptr;
-BrightnessChangedFn g_brightnessOriginal = nullptr;
-BlockSourceGetBlockFn g_getBlock = nullptr;
-BlockSourceIsSolidBlockingBlockFn g_isSolidBlockingBlock = nullptr;
-SetAllDirtyFn g_setAllDirty = nullptr;
-
-std::atomic_bool g_enabled{false};
-std::atomic_bool g_connectedGlassActive{false};
-std::atomic_int g_rebuildDelayUpdates{-1};
-std::atomic_int g_cacheBypassUpdates{0};
-std::atomic<float> g_colorStrength{0.85f};
-std::atomic<float> g_radiusScale{1.0f};
-std::atomic_bool g_wallAttenuation{false};
-std::atomic<std::uint32_t> g_redstoneColor{0xFF321F};
-std::atomic<std::uint32_t> g_soulColor{0x438DFF};
-std::atomic<std::uint32_t> g_seaColor{0x59D7FF};
-std::atomic<std::uint32_t> g_warmColor{0xFFB45C};
-std::atomic<std::uint32_t> g_purpleColor{0xB970FF};
-std::atomic<std::uint32_t> g_greenColor{0x72F29A};
-std::atomic<std::uint64_t> g_cacheEpoch{1};
-std::atomic<void*> g_lastClientInstance{nullptr};
-
-std::mutex g_sourceCacheMutex;
-std::unordered_map<SourceCellKey, std::vector<ColoredSource>, SourceCellKeyHash> g_sourceCache;
-thread_local TintContext g_tintContext;
-thread_local bool g_insideTerrainBuild = false;
-
-int floorDiv16(int value) {
-    return value >= 0 ? value / 16 : -((-value + 15) / 16);
-}
-
-bool samePosition(const BlockPosRaw& a, const BlockPosRaw& b) {
-    return a.x == b.x && a.y == b.y && a.z == b.z;
-}
-
-Rgb unpackColor(std::uint32_t color) {
-    return {
-        static_cast<float>((color >> 16) & 0xFFu) / 255.0f,
-        static_cast<float>((color >> 8) & 0xFFu) / 255.0f,
-        static_cast<float>(color & 0xFFu) / 255.0f,
-    };
-}
-
-std::uint32_t parseColor(std::string_view value, std::uint32_t fallback) {
-    if (!value.empty() && value.front() == '#') value.remove_prefix(1);
-    if (value.size() != 6 && value.size() != 8) return fallback;
-    std::uint32_t result = 0;
-    for (char ch : value) {
-        result <<= 4;
-        if (ch >= '0' && ch <= '9') result |= static_cast<std::uint32_t>(ch - '0');
-        else if (ch >= 'a' && ch <= 'f') result |= static_cast<std::uint32_t>(ch - 'a' + 10);
-        else if (ch >= 'A' && ch <= 'F') result |= static_cast<std::uint32_t>(ch - 'A' + 10);
-        else return fallback;
-    }
-    if (value.size() == 8) result >>= 8;
-    return result & 0xFFFFFFu;
-}
-
-std::string normalizeColor(std::string value, std::uint32_t fallback) {
-    const std::uint32_t color = parseColor(value, fallback);
-    char buffer[10]{};
-    std::snprintf(buffer, sizeof(buffer), "#%06XFF", color);
-    return buffer;
-}
-
-std::string_view stripNamespace(std::string_view name) {
-    const std::size_t separator = name.find(':');
-    if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
-    return name;
-}
-
-bool contains(std::string_view value, std::string_view part) {
-    return value.find(part) != std::string_view::npos;
-}
-
-void clearSourceCache() {
-    g_cacheEpoch.fetch_add(1, std::memory_order_acq_rel);
-    std::scoped_lock lock(g_sourceCacheMutex);
-    g_sourceCache.clear();
-}
-
-void invalidateSourceNeighborhood(void* region, const BlockPosRaw& position) {
-    if (!region) return;
-    const int centerX = floorDiv16(position.x);
-    const int centerY = floorDiv16(position.y);
-    const int centerZ = floorDiv16(position.z);
-    g_cacheEpoch.fetch_add(1, std::memory_order_acq_rel);
-    std::scoped_lock lock(g_sourceCacheMutex);
-    for (int y = centerY - 1; y <= centerY + 1; ++y) {
-        for (int z = centerZ - 1; z <= centerZ + 1; ++z) {
-            for (int x = centerX - 1; x <= centerX + 1; ++x) {
-                g_sourceCache.erase({region, x, y, z});
-            }
-        }
-    }
-}
-
-std::optional<Rgb> sourceColor(const void* rawBlock) {
-    if (!rawBlock) return std::nullopt;
-    const auto emission = bedrocktools::sdk::field<const std::uint8_t>(
-        rawBlock,
-        bedrocktools::sdk::offsets::Block::mLightEmission
-    );
-    if (emission == 0 || emission > 15) return std::nullopt;
-
-    const auto* block = static_cast<const bedrocktools::sdk::Block*>(rawBlock);
-    const std::string* fullName = block->fullName();
-    if (!fullName || fullName->size() > 256) return std::nullopt;
-    const std::string_view name = stripNamespace(*fullName);
-
-    const auto load = [](const std::atomic<std::uint32_t>& color) {
-        return unpackColor(color.load(std::memory_order_relaxed));
-    };
-
-    if (contains(name, "redstone_torch") || contains(name, "redstone_lamp")
-        || contains(name, "redstone_ore")) {
-        return load(g_redstoneColor);
-    }
-    if (contains(name, "soul_torch") || contains(name, "soul_lantern")
-        || contains(name, "soul_campfire") || name == "soul_fire") {
-        return load(g_soulColor);
-    }
-    if (name == "sea_lantern" || name == "conduit" || contains(name, "sea_pickle")) {
-        return load(g_seaColor);
-    }
-    if (contains(name, "copper_torch") || contains(name, "copper_lantern")
-        || contains(name, "verdant_froglight") || name == "glow_lichen"
-        || contains(name, "cave_vines") || contains(name, "end_portal_frame")) {
-        return load(g_greenColor);
-    }
-    if (contains(name, "pearlescent_froglight") || contains(name, "amethyst")
-        || contains(name, "portal") || contains(name, "respawn_anchor")
-        || contains(name, "sculk")) {
-        return load(g_purpleColor);
-    }
-    if (name == "end_rod" || name == "beacon") {
-        const Rgb cool = load(g_seaColor);
-        return Rgb{0.76f + cool.r * 0.24f, 0.76f + cool.g * 0.24f, 0.76f + cool.b * 0.24f};
-    }
-    if (contains(name, "ochre_froglight") || contains(name, "lava") || contains(name, "magma")
-        || name == "fire" || contains(name, "campfire") || contains(name, "torch")
-        || contains(name, "lantern") || contains(name, "glowstone") || contains(name, "shroomlight")
-        || contains(name, "jack_o_lantern") || contains(name, "lit_pumpkin")
-        || contains(name, "candle") || contains(name, "furnace") || contains(name, "smoker")
-        || contains(name, "blast_furnace") || contains(name, "copper_bulb")) {
-        return load(g_warmColor);
-    }
-    if (name == "light_block") return std::nullopt;
-    return load(g_warmColor);
-}
-
-std::vector<ColoredSource> scanSourceCell(const SourceCellKey& key) {
-    std::vector<ColoredSource> sources;
-    if (!key.region || !g_getBlock) return sources;
-    const int minX = key.x * 16;
-    const int minY = key.y * 16;
-    const int minZ = key.z * 16;
-    sources.reserve(8);
-
-    for (int y = minY; y < minY + 16; ++y) {
-        for (int z = minZ; z < minZ + 16; ++z) {
-            for (int x = minX; x < minX + 16; ++x) {
-                const BlockPosRaw position{x, y, z};
-                const void* block = g_getBlock(key.region, &position, 0);
-                const auto color = sourceColor(block);
-                if (!color.has_value()) continue;
-                const auto emission = bedrocktools::sdk::field<const std::uint8_t>(
-                    block,
-                    bedrocktools::sdk::offsets::Block::mLightEmission
-                );
-                sources.push_back({position, *color, static_cast<float>(emission)});
-            }
-        }
-    }
-    return sources;
-}
-
-void appendCellSources(const SourceCellKey& key, std::vector<ColoredSource>& destination) {
-    if (g_cacheBypassUpdates.load(std::memory_order_acquire) > 0) {
-        std::vector<ColoredSource> scanned = scanSourceCell(key);
-        destination.insert(destination.end(), scanned.begin(), scanned.end());
-        return;
-    }
-
-    {
-        std::scoped_lock lock(g_sourceCacheMutex);
-        const auto found = g_sourceCache.find(key);
-        if (found != g_sourceCache.end()) {
-            destination.insert(destination.end(), found->second.begin(), found->second.end());
+    void add(BlockPos source, Emitter emitter, float remaining) {
+        if (count < lights.size()) {
+            lights[count++] = {source, emitter, remaining};
+            if (remaining < lights[weakest].remaining) weakest = count - 1;
             return;
         }
-    }
+        if (remaining <= lights[weakest].remaining) return;
 
-    const std::uint64_t epoch = g_cacheEpoch.load(std::memory_order_acquire);
-    std::vector<ColoredSource> scanned = scanSourceCell(key);
-    destination.insert(destination.end(), scanned.begin(), scanned.end());
-
-    std::scoped_lock lock(g_sourceCacheMutex);
-    if (epoch != g_cacheEpoch.load(std::memory_order_relaxed)) return;
-    if (g_sourceCache.size() >= 4096) g_sourceCache.clear();
-    g_sourceCache.try_emplace(key, std::move(scanned));
-}
-
-void gatherNearbySources(void* region, const BlockPosRaw& position, std::vector<ColoredSource>& sources) {
-    const float radiusScale = g_radiusScale.load(std::memory_order_relaxed);
-    const int cellRadius = std::clamp(static_cast<int>(std::ceil(16.0f * radiusScale / 16.0f)), 1, 2);
-    const int centerX = floorDiv16(position.x);
-    const int centerY = floorDiv16(position.y);
-    const int centerZ = floorDiv16(position.z);
-    sources.reserve(48);
-    for (int cy = centerY - cellRadius; cy <= centerY + cellRadius; ++cy) {
-        for (int cz = centerZ - cellRadius; cz <= centerZ + cellRadius; ++cz) {
-            for (int cx = centerX - cellRadius; cx <= centerX + cellRadius; ++cx) {
-                appendCellSources({region, cx, cy, cz}, sources);
-            }
+        lights[weakest] = {source, emitter, remaining};
+        weakest = 0;
+        for (std::size_t index = 1; index < count; ++index) {
+            if (lights[index].remaining < lights[weakest].remaining) weakest = index;
         }
     }
+};
+
+using OffsetFn = void (*)(sdk::Tessellator*, float, float, float);
+using BlockChangedFn = void (*)(sdk::RenderChunkCoordinator*, BlockSource*, const BlockPos*, unsigned,
+                               const Block*, const Block*, int, const void*, std::uint8_t, void*);
+using SubChunkLoadedFn = void (*)(sdk::RenderChunkCoordinator*, void*, const sdk::LevelChunk*, std::int16_t, bool);
+using SetDirtyFn = void (*)(sdk::RenderChunkCoordinator*, const BlockPos*, const BlockPos*, bool, bool, bool);
+using IsSolidFn = bool (*)(BlockSource*, const BlockPos*);
+
+OffsetFn originalOffset = nullptr;
+BlockChangedFn originalBlockChanged = nullptr;
+SubChunkLoadedFn originalSubChunkLoaded = nullptr;
+SetDirtyFn setDirty = nullptr;
+IsSolidFn isSolid = nullptr;
+hooks::Handle offsetHook = nullptr;
+hooks::Handle blockChangeHook = nullptr;
+hooks::Handle subChunkLoadHook = nullptr;
+std::atomic_bool active{false};
+std::shared_ptr<const Lighting> settings;
+std::atomic<Clock::duration::rep> rebuildAfter{0};
+
+std::uint32_t parseColor(std::string_view text, std::uint32_t fallback) {
+    if (text.starts_with('#')) text.remove_prefix(1);
+    if (text.size() != 6 && text.size() != 8) return fallback;
+    std::uint32_t result = 0;
+    for (const char ch : text) {
+        result <<= 4;
+        if (ch >= '0' && ch <= '9') result |= ch - '0';
+        else if (ch >= 'a' && ch <= 'f') result |= ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') result |= ch - 'A' + 10;
+        else return fallback;
+    }
+    return text.size() == 8 ? result >> 8 : result;
 }
 
-float wallTransmission(void* region, const BlockPosRaw& target, const BlockPosRaw& source) {
-    if (!g_wallAttenuation.load(std::memory_order_relaxed) || !g_isSolidBlockingBlock
-        || samePosition(target, source)) {
-        return 1.0f;
-    }
+Vec3 unpackColor(std::uint32_t color) {
+    return {((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f, (color & 0xFF) / 255.0f};
+}
 
-    const float sourceX = static_cast<float>(source.x) + 0.5f;
-    const float sourceY = static_cast<float>(source.y) + 0.5f;
-    const float sourceZ = static_cast<float>(source.z) + 0.5f;
-    float startX = std::clamp(sourceX, static_cast<float>(target.x), static_cast<float>(target.x + 1));
-    float startY = std::clamp(sourceY, static_cast<float>(target.y), static_cast<float>(target.y + 1));
-    float startZ = std::clamp(sourceZ, static_cast<float>(target.z), static_cast<float>(target.z + 1));
-    const float deltaX = sourceX - startX;
-    const float deltaY = sourceY - startY;
-    const float deltaZ = sourceZ - startZ;
-    const float distance = std::sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
-    if (distance <= 1.0f) return 1.0f;
+std::shared_ptr<const Lighting> currentLighting() {
+    if (!active.load(std::memory_order_acquire)) return {};
+    auto lighting = std::atomic_load_explicit(&settings, std::memory_order_acquire);
+    return lighting && lighting->strength > 0.001f ? lighting : nullptr;
+}
 
-    const float inverseDistance = 1.0f / distance;
-    startX += deltaX * inverseDistance * 0.03f;
-    startY += deltaY * inverseDistance * 0.03f;
-    startZ += deltaZ * inverseDistance * 0.03f;
-    const int steps = std::max(2, static_cast<int>(std::ceil(distance * 1.25f)));
-    BlockPosRaw last = target;
+Emitter getEmitter(const Block* block) {
+    if (!block) return {};
+    const int emission = block->lightEmission();
+    if (emission <= 0 || emission > 15) return {};
+    const auto* fullName = block->fullName();
+    if (!fullName || fullName->size() > 256) return {};
+    std::string_view name = *fullName;
+    const auto separator = name.find(':');
+    if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
+
+    const auto has = [name](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    if (name == "light_block") return {};
+    if (has("redstone_torch") || has("redstone_lamp") || has("redstone_ore"))
+        return {emission, LightColor::Redstone};
+    if (has("soul_torch") || has("soul_lantern") || has("soul_campfire") || name == "soul_fire")
+        return {emission, LightColor::Soul};
+    if (name == "sea_lantern" || name == "conduit" || has("sea_pickle"))
+        return {emission, LightColor::Sea};
+    if (has("copper_torch") || has("copper_lantern") || has("verdant_froglight") || name == "glow_lichen"
+        || has("cave_vines") || has("end_portal_frame"))
+        return {emission, LightColor::Green};
+    if (has("pearlescent_froglight") || has("amethyst") || has("portal") || has("respawn_anchor") || has("sculk"))
+        return {emission, LightColor::Purple};
+    if (name == "end_rod" || name == "beacon") return {emission, LightColor::Pale};
+    return {emission, LightColor::Warm};
+}
+
+int gap(int position, int minimum, int maximum) {
+    return std::max({minimum - position, position - maximum, 0});
+}
+
+std::size_t gridIndex(int x, int y, int z) {
+    return (y * gridSide + z) * gridSide + x;
+}
+
+float wallTransmission(BlockSource* source, BlockPos target, BlockPos light) {
+    const Vec3 end{light.x + 0.5f, light.y + 0.5f, light.z + 0.5f};
+    Vec3 delta{end.x - target.x, end.y - target.y, end.z - target.z};
+    const float distance = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    if (distance <= 1.0f || !isSolid) return 1.0f;
+    const int steps = static_cast<int>(std::ceil(distance * 1.25f));
+    delta = {delta.x / steps, delta.y / steps, delta.z / steps};
+    BlockPos previous = target;
     float transmission = 1.0f;
-
     for (int step = 1; step < steps; ++step) {
-        const float t = static_cast<float>(step) / static_cast<float>(steps);
-        const BlockPosRaw sample{
-            static_cast<int>(std::floor(startX + (sourceX - startX) * t)),
-            static_cast<int>(std::floor(startY + (sourceY - startY) * t)),
-            static_cast<int>(std::floor(startZ + (sourceZ - startZ) * t)),
+        const BlockPos position{
+            static_cast<int>(std::floor(target.x + delta.x * step)),
+            static_cast<int>(std::floor(target.y + delta.y * step)),
+            static_cast<int>(std::floor(target.z + delta.z * step))
         };
-        if (samePosition(sample, last) || samePosition(sample, target) || samePosition(sample, source)) continue;
-        last = sample;
-        if (g_isSolidBlockingBlock(region, &sample)) {
+        if ((position.x == previous.x && position.y == previous.y && position.z == previous.z)
+            || (position.x == light.x && position.y == light.y && position.z == light.z)) continue;
+        previous = position;
+        if (isSolid(source, &position)) {
             transmission *= 0.3f;
-            if (transmission < 0.1f) return 0.1f;
+            if (transmission <= 0.1f) return 0.1f;
         }
     }
     return transmission;
 }
 
-TintSample calculateVertexTint(const TintContext& context, float x, float y, float z) {
-    if (!context.sources) return {};
-
-    float red = 0.0f;
-    float green = 0.0f;
-    float blue = 0.0f;
-    float totalWeight = 0.0f;
-    float strongestSaturation = 0.0f;
-    const float radiusScale = g_radiusScale.load(std::memory_order_relaxed);
-    for (const PreparedSource& prepared : *context.sources) {
-        const ColoredSource& source = prepared.source;
-        const float centerX = static_cast<float>(source.position.x) + 0.5f;
-        const float centerY = static_cast<float>(source.position.y) + 0.5f;
-        const float centerZ = static_cast<float>(source.position.z) + 0.5f;
-        const float dx = std::max(0.0f, std::abs(x - centerX) - 0.5f);
-        const float dy = std::max(0.0f, std::abs(y - centerY) - 0.5f);
-        const float dz = std::max(0.0f, std::abs(z - centerZ) - 0.5f);
-        const float distance = (dx + dy + dz) / radiusScale;
-        const float remainingLight = source.emission - distance;
-        if (remainingLight <= 0.0f) continue;
-        const float weight = (remainingLight / 15.0f) * prepared.transmission;
-        if (weight <= 0.001f) continue;
-        red += source.color.r * weight;
-        green += source.color.g * weight;
-        blue += source.color.b * weight;
-        totalWeight += weight;
-        strongestSaturation = std::max(
-            strongestSaturation,
-            (remainingLight / source.emission) * prepared.transmission
-        );
-    }
-
-    if (totalWeight <= 0.001f) return {};
-    return {
-        {red / totalWeight, green / totalWeight, blue / totalWeight},
-        std::clamp(
-            strongestSaturation * g_colorStrength.load(std::memory_order_relaxed),
-            0.0f,
-            1.0f
-        ),
-        true,
-    };
-}
-
-std::uint32_t tintPackedColor(std::uint32_t packed, const TintSample& tint) {
-    if (!tint.active || tint.amount <= 0.001f) return packed;
-    const float red = static_cast<float>(packed & 0xFFu);
-    const float green = static_cast<float>((packed >> 8) & 0xFFu);
-    const float blue = static_cast<float>((packed >> 16) & 0xFFu);
-    const float peak = std::max({red, green, blue});
-    const float inverseAmount = 1.0f - tint.amount;
-    const auto channel = [inverseAmount, &tint, peak](float base, float hue) {
-        return static_cast<std::uint32_t>(std::clamp(
-            std::lround(base * inverseAmount + peak * hue * tint.amount),
-            0l,
-            255l
-        ));
-    };
-    const std::uint32_t outRed = channel(red, tint.color.r);
-    const std::uint32_t outGreen = channel(green, tint.color.g);
-    const std::uint32_t outBlue = channel(blue, tint.color.b);
-    return (packed & 0xFF000000u) | (outBlue << 16) | (outGreen << 8) | outRed;
-}
-
-class TintGuard {
+class LightField {
 public:
-    TintGuard(void* blockTessellator, void* meshTessellator, const BlockPosRaw& position)
-        : m_previous(g_tintContext) {
-        if (!g_enabled.load(std::memory_order_relaxed) || !blockTessellator || !meshTessellator) return;
-        void* region = bedrocktools::sdk::field<void*>(
-            blockTessellator,
-            bedrocktools::sdk::offsets::BlockTessellator::mRegion
-        );
-        if (!region) return;
-        std::vector<ColoredSource> nearby;
-        gatherNearbySources(region, position, nearby);
-        m_sources.reserve(nearby.size());
-        for (const ColoredSource& source : nearby) {
-            m_sources.push_back({source, wallTransmission(region, position, source.position)});
+    LightField(BlockSource* region, BlockPos origin, const Lighting& settings)
+        : region(region), origin(origin), settings(settings) {}
+
+    void add(const LightSource& source) {
+        const float reach = source.emitter.emission * settings.radiusScale;
+        const auto radius = static_cast<int>(std::ceil(reach));
+        const auto lower = [radius](int low, int base) { return std::clamp((low - base - radius) / gridStep, 0, gridSide - 1); };
+        const auto upper = [radius](int high, int base) { return std::clamp((high + 1 - base + radius) / gridStep, 0, gridSide - 1); };
+        const auto color = settings.colors[static_cast<std::size_t>(source.emitter.color)];
+        const float inverseScale = 1.0f / settings.radiusScale;
+
+        for (int y = lower(source.min.y, origin.y); y <= upper(source.max.y, origin.y); ++y) {
+            const int worldY = origin.y + y * gridStep;
+            const int dy = gap(worldY, source.min.y, source.max.y + 1);
+            if (dy >= reach) continue;
+
+            for (int z = lower(source.min.z, origin.z); z <= upper(source.max.z, origin.z); ++z) {
+                const int worldZ = origin.z + z * gridStep;
+                const int yz = dy + gap(worldZ, source.min.z, source.max.z + 1);
+                if (yz >= reach) continue;
+
+                for (int x = lower(source.min.x, origin.x); x <= upper(source.max.x, origin.x); ++x) {
+                    const int worldX = origin.x + x * gridStep;
+                    const int distance = yz + gap(worldX, source.min.x, source.max.x + 1);
+                    if (distance >= reach) continue;
+                    const auto index = gridIndex(x, y, z);
+                    const float remaining = source.emitter.emission - distance * inverseScale;
+                    lit = true;
+                    if (settings.throughWalls) {
+                        samples[index].add(color, remaining, source.emitter.emission, 1.0f);
+                        continue;
+                    }
+                    if (wallSamples.empty()) wallSamples.resize(gridSize);
+                    const BlockPos nearest{
+                        std::clamp(worldX, source.min.x, source.max.x),
+                        std::clamp(worldY, source.min.y, source.max.y),
+                        std::clamp(worldZ, source.min.z, source.max.z)
+                    };
+                    wallSamples[index].add(nearest, source.emitter, remaining);
+                }
+            }
         }
-        g_tintContext = {meshTessellator, &m_sources, !m_sources.empty()};
     }
 
-    ~TintGuard() {
-        g_tintContext = m_previous;
-    }
+    bool finish() {
+        if (!lit) return false;
 
-private:
-    TintContext m_previous;
-    std::vector<PreparedSource> m_sources;
-};
-
-bool tessellateBlockDetour(
-    void* blockTessellator,
-    void* meshTessellator,
-    const void* block,
-    const BlockPosRaw* position,
-    std::uint64_t faces,
-    const void* airAndSimpleBlocks
-) {
-    if (!g_tessellateBlockOriginal) return false;
-    if (!position || !g_insideTerrainBuild) {
-        return g_tessellateBlockOriginal(
-            blockTessellator,
-            meshTessellator,
-            block,
-            position,
-            faces,
-            airAndSimpleBlocks
-        );
-    }
-    TintGuard guard(blockTessellator, meshTessellator, *position);
-    return g_tessellateBlockOriginal(
-        blockTessellator,
-        meshTessellator,
-        block,
-        position,
-        faces,
-        airAndSimpleBlocks
-    );
-}
-
-void colorDetour(void* tessellator, float red, float green, float blue, float alpha) {
-    if (!g_colorOriginal) return;
-    g_colorOriginal(tessellator, red, green, blue, alpha);
-}
-
-void colorObjectDetour(void* tessellator, const ColorRaw* color) {
-    if (!g_colorObjectOriginal || !color) return;
-    g_colorObjectOriginal(tessellator, color);
-}
-
-void vertexDetour(void* tessellator, float x, float y, float z) {
-    if (!g_vertexOriginal) return;
-    ConnectedGlassAdjustTessellatorVertex(tessellator, x, z);
-    if (!g_tintContext.active || g_tintContext.tessellator != tessellator) {
-        g_vertexOriginal(tessellator, x, y, z);
-        return;
-    }
-    const bool colorSet = bedrocktools::sdk::field<const std::uint8_t>(
-        tessellator,
-        bedrocktools::sdk::offsets::Tessellator::mNextColorSet
-    ) != 0;
-    if (!colorSet) {
-        g_vertexOriginal(tessellator, x, y, z);
-        return;
-    }
-
-    auto& packed = bedrocktools::sdk::field<std::uint32_t>(
-        tessellator,
-        bedrocktools::sdk::offsets::Tessellator::mNextColor
-    );
-    const std::uint32_t originalColor = packed;
-    packed = tintPackedColor(originalColor, calculateVertexTint(g_tintContext, x, y, z));
-    g_vertexOriginal(tessellator, x, y, z);
-    packed = originalColor;
-}
-
-class TerrainBuildGuard {
-public:
-    TerrainBuildGuard() : m_previous(g_insideTerrainBuild) {
-        g_insideTerrainBuild = true;
-    }
-
-    ~TerrainBuildGuard() {
-        g_insideTerrainBuild = m_previous;
-    }
-
-private:
-    bool m_previous;
-};
-
-bool useNewTessellationDetour(const void* block, bool onlyNew) {
-    if (!g_useNewTessellationOriginal) return onlyNew;
-    const bool nativeResult = g_useNewTessellationOriginal(block, onlyNew);
-    const bool coloredLights = g_enabled.load(std::memory_order_acquire);
-    const bool connectedGlass = g_connectedGlassActive.load(std::memory_order_acquire);
-    if (!nativeResult || !block || !g_insideTerrainBuild || !g_blockGraphicsForBlock
-        || (!coloredLights && !connectedGlass)) return nativeResult;
-
-    const auto* blockObj = static_cast<const bedrocktools::sdk::Block*>(block);
-    const std::string* fullName = blockObj->fullName();
-    if (!fullName || fullName->size() > 256 || !fullName->starts_with("minecraft:")) return nativeResult;
-    const bool glass = connectedGlass && ConnectedGlassUsesLegacyTessellation(block);
-    if (!coloredLights && !glass) return nativeResult;
-    const void* graphics = g_blockGraphicsForBlock(block);
-    if (!graphics) return nativeResult;
-    const auto shape = bedrocktools::sdk::field<std::uint32_t>(
-        graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape
-    );
-    const bool cube = shape == 0 || shape == 67 || shape == 93 || shape == 117;
-    if (glass && (cube || shape == 18 || shape == 87)) return false;
-    if (coloredLights && cube) return false;
-    return nativeResult;
-}
-
-void renderChunkBuilderBuildDetour(
-    void* builder,
-    void* geometry,
-    bool transparentLeaves,
-    std::int32_t lightingType,
-    bool forExport,
-    const void* lightingCapabilities
-) {
-    if (!g_renderChunkBuilderBuildOriginal) return;
-    if ((!g_enabled.load(std::memory_order_relaxed)
-         && !g_connectedGlassActive.load(std::memory_order_relaxed)) || forExport) {
-        g_renderChunkBuilderBuildOriginal(
-            builder,
-            geometry,
-            transparentLeaves,
-            lightingType,
-            forExport,
-            lightingCapabilities
-        );
-        return;
-    }
-
-    TerrainBuildGuard guard;
-    g_renderChunkBuilderBuildOriginal(
-        builder,
-        geometry,
-        transparentLeaves,
-        lightingType,
-        forExport,
-        lightingCapabilities
-    );
-}
-
-void brightnessChangedDetour(void* coordinator, void* source, const BlockPosRaw* position) {
-    const bool refreshColoredLighting =
-        g_enabled.load(std::memory_order_relaxed) && source && position;
-    if (refreshColoredLighting) {
-        g_cacheBypassUpdates.store(3, std::memory_order_release);
-        invalidateSourceNeighborhood(source, *position);
-    }
-    if (g_brightnessOriginal) g_brightnessOriginal(coordinator, source, position);
-    if (refreshColoredLighting) {
-        invalidateSourceNeighborhood(source, *position);
-        g_rebuildDelayUpdates.store(2, std::memory_order_release);
-    }
-}
-
-template <typename Function>
-bedrocktools::hooks::Handle installHook(
-    bedrocktools::memory::SignatureId id,
-    void* detour,
-    Function* original
-) {
-    const std::uintptr_t address = bedrocktools::memory::resolve(id);
-    if (!address) return nullptr;
-    return bedrocktools::hooks::install(
-        reinterpret_cast<void*>(address),
-        detour,
-        reinterpret_cast<void**>(original)
-    );
-}
-
-bool rebuildRenderChunks(void* clientInstance) {
-    if (!clientInstance || !g_setAllDirty) return false;
-    void* levelRenderer = bedrocktools::sdk::field<void*>(
-        clientInstance,
-        bedrocktools::sdk::offsets::ClientInstance::mLevelRenderer
-    );
-    if (!levelRenderer) return false;
-    void* node = bedrocktools::sdk::field<void*>(
-        levelRenderer,
-        bedrocktools::sdk::offsets::LevelRenderer::mRenderChunkCoordinators
-            + bedrocktools::sdk::offsets::HashTable::mFirstNode
-    );
-
-    bool rebuilt = false;
-    std::size_t visited = 0;
-    while (node && visited++ < bedrocktools::sdk::offsets::RenderChunkCoordinator::MaxNodes) {
-        void* next = bedrocktools::sdk::field<void*>(node, bedrocktools::sdk::offsets::HashNode::mNext);
-        void* coordinator = bedrocktools::sdk::field<void*>(
-            node,
-            bedrocktools::sdk::offsets::HashNode::mValuePointer
-        );
-        if (coordinator) {
-            g_setAllDirty(coordinator, true, false);
-            rebuilt = true;
+        if (!wallSamples.empty()) {
+            for (int y = 0; y < gridSide; ++y) {
+                for (int z = 0; z < gridSide; ++z) {
+                    for (int x = 0; x < gridSide; ++x) {
+                        const auto index = gridIndex(x, y, z);
+                        const auto& wall = wallSamples[index];
+                        const auto target = origin + BlockPos{x * gridStep, y * gridStep, z * gridStep};
+                        for (std::size_t sample = 0; sample < wall.count; ++sample) {
+                            const auto& light = wall.lights[sample];
+                            const auto color = settings.colors[static_cast<std::size_t>(light.emitter.color)];
+                            samples[index].add(color, light.remaining, light.emitter.emission,
+                                               wallTransmission(region, target, light.position));
+                        }
+                    }
+                }
+            }
         }
-        node = next;
-    }
-    return rebuilt;
-}
 
-void handleClientUpdate(void* clientInstance) {
-    int bypassUpdates = g_cacheBypassUpdates.load(std::memory_order_acquire);
-    while (bypassUpdates > 0 && !g_cacheBypassUpdates.compare_exchange_weak(
-        bypassUpdates,
-        bypassUpdates - 1,
-        std::memory_order_acq_rel
-    )) {
-    }
-
-    int delayUpdates = g_rebuildDelayUpdates.load(std::memory_order_acquire);
-    if (delayUpdates < 0) return;
-    if (delayUpdates > 0) {
-        g_rebuildDelayUpdates.compare_exchange_strong(
-            delayUpdates,
-            delayUpdates - 1,
-            std::memory_order_acq_rel
-        );
-        return;
-    }
-
-    clearSourceCache();
-    if (rebuildRenderChunks(clientInstance)) {
-        int expected = 0;
-        g_rebuildDelayUpdates.compare_exchange_strong(
-            expected,
-            -1,
-            std::memory_order_acq_rel
-        );
-    }
-}
-
-void removeHooks() {
-    if (!g_connectedGlassActive.load(std::memory_order_acquire)) {
-        bedrocktools::hooks::remove(g_renderChunkBuilderBuildHook);
-        g_renderChunkBuilderBuildHook = nullptr;
-        g_renderChunkBuilderBuildOriginal = nullptr;
-    }
-    bedrocktools::hooks::remove(g_brightnessHook);
-    g_brightnessHook = nullptr;
-    bedrocktools::hooks::remove(g_colorObjectHook);
-    g_colorObjectHook = nullptr;
-    if (!g_connectedGlassActive.load(std::memory_order_acquire)) {
-        bedrocktools::hooks::remove(g_vertexHook);
-        g_vertexHook = nullptr;
-        g_vertexOriginal = nullptr;
-    }
-    bedrocktools::hooks::remove(g_colorHook);
-    g_colorHook = nullptr;
-    bedrocktools::hooks::remove(g_tessellateBlockHook);
-    g_tessellateBlockHook = nullptr;
-    if (!g_connectedGlassActive.load(std::memory_order_acquire)) {
-        bedrocktools::hooks::remove(g_useNewTessellationHook);
-        g_useNewTessellationHook = nullptr;
-        g_useNewTessellationOriginal = nullptr;
-    }
-    g_tessellateBlockOriginal = nullptr;
-    g_colorOriginal = nullptr;
-    g_colorObjectOriginal = nullptr;
-    g_brightnessOriginal = nullptr;
-}
-
-}
-
-void applySettings(const Settings& input) {
-    const float colorIntensity = std::clamp(input.colorIntensity, 0.0f, 1.0f);
-    const float lightSpread = std::clamp(input.lightSpread, 0.5f, 1.5f);
-    const std::string redstoneColor = normalizeColor(input.redstoneColor, 0xFF321F);
-    const std::string soulColor = normalizeColor(input.soulColor, 0x438DFF);
-    const std::string seaColor = normalizeColor(input.seaColor, 0x59D7FF);
-    const std::string warmColor = normalizeColor(input.warmColor, 0xFFB45C);
-    const std::string purpleColor = normalizeColor(input.purpleColor, 0xB970FF);
-    const std::string greenColor = normalizeColor(input.greenColor, 0x72F29A);
-
-    g_colorStrength.store(colorIntensity, std::memory_order_relaxed);
-    g_radiusScale.store(lightSpread, std::memory_order_relaxed);
-    g_wallAttenuation.store(!input.lightThroughWalls, std::memory_order_relaxed);
-    g_redstoneColor.store(input.customizeColors ? parseColor(redstoneColor, 0xFF321F) : 0xFF321F, std::memory_order_relaxed);
-    g_soulColor.store(input.customizeColors ? parseColor(soulColor, 0x438DFF) : 0x438DFF, std::memory_order_relaxed);
-    g_seaColor.store(input.customizeColors ? parseColor(seaColor, 0x59D7FF) : 0x59D7FF, std::memory_order_relaxed);
-    g_warmColor.store(input.customizeColors ? parseColor(warmColor, 0xFFB45C) : 0xFFB45C, std::memory_order_relaxed);
-    g_purpleColor.store(input.customizeColors ? parseColor(purpleColor, 0xB970FF) : 0xB970FF, std::memory_order_relaxed);
-    g_greenColor.store(input.customizeColors ? parseColor(greenColor, 0x72F29A) : 0x72F29A, std::memory_order_relaxed);
-    clearSourceCache();
-}
-
-bool installHooks() {
-    if (g_getBlock && g_isSolidBlockingBlock && g_setAllDirty && g_blockGraphicsForBlock
-        && g_useNewTessellationHook && g_tessellateBlockHook
-        && g_colorHook && g_colorObjectHook && g_vertexHook && g_brightnessHook
-        && g_renderChunkBuilderBuildHook) {
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            blends[index] = samples[index].blend(settings.strength);
+        }
         return true;
     }
 
-    if (!g_blockGraphicsForBlock) {
-        g_blockGraphicsForBlock = reinterpret_cast<BlockGraphicsForBlockFn>(bedrocktools::memory::resolve(
-            bedrocktools::memory::SignatureId::BlockGraphicsForBlock
-        ));
-    }
-    g_getBlock = reinterpret_cast<BlockSourceGetBlockFn>(bedrocktools::memory::resolve(
-        bedrocktools::memory::SignatureId::BlockSourceGetBlockForTessellation
-    ));
-    g_isSolidBlockingBlock = reinterpret_cast<BlockSourceIsSolidBlockingBlockFn>(bedrocktools::memory::resolve(
-        bedrocktools::memory::SignatureId::BlockSourceIsSolidBlockingBlock
-    ));
-    g_setAllDirty = reinterpret_cast<SetAllDirtyFn>(bedrocktools::memory::resolve(
-        bedrocktools::memory::SignatureId::RenderChunkCoordinatorSetAllDirty
-    ));
+    Blend at(Vec3 position) const {
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)
+            || position.x < -1.0f || position.y < -1.0f || position.z < -1.0f
+            || position.x > 17.0f || position.y > 17.0f || position.z > 17.0f) return {};
 
-    if (!g_useNewTessellationHook) {
-        g_useNewTessellationHook = installHook(
-            bedrocktools::memory::SignatureId::BlockTessellatorPipelineUseNewTessellation,
-            reinterpret_cast<void*>(useNewTessellationDetour),
-            &g_useNewTessellationOriginal
-        );
+        const float x = std::clamp(position.x / gridStep, 0.0f, static_cast<float>(gridSide - 1));
+        const float y = std::clamp(position.y / gridStep, 0.0f, static_cast<float>(gridSide - 1));
+        const float z = std::clamp(position.z / gridStep, 0.0f, static_cast<float>(gridSide - 1));
+        const int x0 = std::min(static_cast<int>(x), gridSide - 2);
+        const int y0 = std::min(static_cast<int>(y), gridSide - 2);
+        const int z0 = std::min(static_cast<int>(z), gridSide - 2);
+        const float fx = x - x0;
+        const float fy = y - y0;
+        const float fz = z - z0;
+
+        const Blend lowerFront = mix(blends[gridIndex(x0, y0, z0)], blends[gridIndex(x0 + 1, y0, z0)], fx);
+        const Blend lowerBack = mix(blends[gridIndex(x0, y0, z0 + 1)], blends[gridIndex(x0 + 1, y0, z0 + 1)], fx);
+        const Blend upperFront = mix(blends[gridIndex(x0, y0 + 1, z0)], blends[gridIndex(x0 + 1, y0 + 1, z0)], fx);
+        const Blend upperBack = mix(blends[gridIndex(x0, y0 + 1, z0 + 1)], blends[gridIndex(x0 + 1, y0 + 1, z0 + 1)], fx);
+        return mix(mix(lowerFront, lowerBack, fz), mix(upperFront, upperBack, fz), fy);
     }
-    if (!g_tessellateBlockHook) {
-        g_tessellateBlockHook = installHook(
-            bedrocktools::memory::SignatureId::BlockTessellatorTessellateBlockInWorld,
-            reinterpret_cast<void*>(tessellateBlockDetour),
-            &g_tessellateBlockOriginal
-        );
+
+private:
+    static Blend mix(const Blend& first, const Blend& second, float amount) {
+        return {first.r + (second.r - first.r) * amount, first.g + (second.g - first.g) * amount,
+                first.b + (second.b - first.b) * amount, first.amount + (second.amount - first.amount) * amount};
     }
-    if (!g_colorHook) {
-        g_colorHook = installHook(
-            bedrocktools::memory::SignatureId::TessellatorColor,
-            reinterpret_cast<void*>(colorDetour),
-            &g_colorOriginal
-        );
+
+    BlockSource* region;
+    BlockPos origin;
+    const Lighting& settings;
+    bool lit = false;
+    std::array<LightSample, gridSize> samples{};
+    std::array<Blend, gridSize> blends{};
+    std::vector<WallSamples> wallSamples;
+};
+
+class SectionEmitters {
+public:
+    void read(const sdk::SubChunkStorage& storage, BlockPos origin, LightField& field) {
+        const auto palette = storage.palette();
+        if (palette.empty()) return;
+
+        const auto bits = storage.bitsPerElement();
+        if (bits == 0) {
+            const auto emitter = getEmitter(palette.front());
+            if (emitter.emission) field.add({origin, origin + BlockPos{15, 15, 15}, emitter});
+            return;
+        }
+        if (bits > 16) return;
+
+        paletteEmitters.clear();
+        bool found = false;
+        for (const auto* block : palette) {
+            const auto emitter = getEmitter(block);
+            paletteEmitters.push_back(emitter);
+            found |= emitter.emission != 0;
+        }
+        if (!found) return;
+
+        const auto words = storage.packedWords();
+        const auto perWord = 32 / bits;
+        const auto mask = (1u << bits) - 1u;
+        if (words.size() < (4096 + perWord - 1) / perWord) return;
+
+        count = 0;
+        dense.clear();
+        for (std::size_t index = 0; index < 4096;) {
+            std::uint32_t packed = words[index / perWord];
+            for (std::size_t slot = 0; slot < perWord && index < 4096; ++slot, ++index, packed >>= bits) {
+                const auto paletteIndex = packed & mask;
+                if (paletteIndex >= paletteEmitters.size()) continue;
+                const auto emitter = paletteEmitters[paletteIndex];
+                if (emitter.emission == 0) continue;
+                const BlockPos local{static_cast<int>(index >> 8), static_cast<int>(index & 15),
+                                     static_cast<int>((index >> 4) & 15)};
+                const auto position = origin + local;
+                add({position, position, emitter});
+            }
+        }
+
+        if (dense.empty()) {
+            for (std::size_t index = 0; index < count; ++index) field.add(sparse[index]);
+        } else {
+            for (const auto& source : dense) {
+                if (source.emitter.emission) field.add(source);
+            }
+        }
     }
-    if (!g_colorObjectHook) {
-        g_colorObjectHook = installHook(
-            bedrocktools::memory::SignatureId::TessellatorColorObject,
-            reinterpret_cast<void*>(colorObjectDetour),
-            &g_colorObjectOriginal
-        );
+
+private:
+    void add(const LightSource& source) {
+        if (count < sparse.size()) {
+            sparse[count++] = source;
+            return;
+        }
+        if (dense.empty()) {
+            dense.resize(64 * colorCount);
+            for (const auto& light : sparse) addDense(light);
+        }
+        addDense(source);
     }
-    if (!g_vertexHook) {
-        g_vertexHook = installHook(
-            bedrocktools::memory::SignatureId::TessellatorVertex,
-            reinterpret_cast<void*>(vertexDetour),
-            &g_vertexOriginal
-        );
+
+    void addDense(const LightSource& source) {
+        const auto& position = source.min;
+        const int x = (position.x & 15) >> 2;
+        const int y = (position.y & 15) >> 2;
+        const int z = (position.z & 15) >> 2;
+        auto& group = dense[((y * 4 + z) * 4 + x) * colorCount + static_cast<std::size_t>(source.emitter.color)];
+        if (!group.emitter.emission) {
+            group = source;
+            return;
+        }
+        group.min = {std::min(group.min.x, position.x), std::min(group.min.y, position.y), std::min(group.min.z, position.z)};
+        group.max = {std::max(group.max.x, position.x), std::max(group.max.y, position.y), std::max(group.max.z, position.z)};
+        group.emitter.emission = std::max(group.emitter.emission, source.emitter.emission);
     }
-    if (!g_brightnessHook) {
-        g_brightnessHook = installHook(
-            bedrocktools::memory::SignatureId::RenderChunkCoordinatorOnBrightnessChanged,
-            reinterpret_cast<void*>(brightnessChangedDetour),
-            &g_brightnessOriginal
-        );
+
+    std::array<LightSource, 80> sparse{};
+    std::size_t count = 0;
+    std::vector<LightSource> dense;
+    std::vector<Emitter> paletteEmitters;
+};
+
+void gather(BlockSource& region, BlockPos origin, int reach, LightField& field) {
+    const int firstY = std::max(region.minHeight() >> 4, (origin.y - reach) >> 4);
+    const int lastY = std::min((region.maxHeight() - 1) >> 4, (origin.y + sectionSize + reach) >> 4);
+    const int firstX = (origin.x - reach) >> 4;
+    const int lastX = (origin.x + sectionSize + reach) >> 4;
+    const int firstZ = (origin.z - reach) >> 4;
+    const int lastZ = (origin.z + sectionSize + reach) >> 4;
+    SectionEmitters emitters;
+
+    const auto separation = [](int current, int low, int high) {
+        return std::max({low - current - sectionSize, current - high, 0});
+    };
+    for (int z = firstZ; z <= lastZ; ++z) {
+        for (int x = firstX; x <= lastX; ++x) {
+            const int baseX = x * sectionSize;
+            const int baseZ = z * sectionSize;
+            const int horizontalGap = separation(baseX, origin.x, origin.x + sectionSize)
+                                    + separation(baseZ, origin.z, origin.z + sectionSize);
+            if (horizontalGap >= reach) continue;
+            auto* chunk = region.chunk({x, z});
+            if (!chunk) continue;
+            const int chunkMinY = chunk->min().y >> 4;
+            for (int y = firstY; y <= lastY; ++y) {
+                const int baseY = y * sectionSize;
+                if (horizontalGap + separation(baseY, origin.y, origin.y + sectionSize) >= reach) continue;
+                if (const auto* storage = chunk->primaryStorage(y - chunkMinY)) {
+                    emitters.read(*storage, {baseX, baseY, baseZ}, field);
+                }
+            }
+        }
     }
-    if (!g_renderChunkBuilderBuildHook) {
-        g_renderChunkBuilderBuildHook = installHook(
-            bedrocktools::memory::SignatureId::RenderChunkBuilderBuild,
-            reinterpret_cast<void*>(renderChunkBuilderBuildDetour),
-            &g_renderChunkBuilderBuildOriginal
-        );
-    }
-    const bool installed = g_getBlock && g_isSolidBlockingBlock && g_setAllDirty && g_blockGraphicsForBlock
-        && g_useNewTessellationHook && g_tessellateBlockHook
-        && g_colorHook && g_colorObjectHook && g_vertexHook && g_brightnessHook
-        && g_renderChunkBuilderBuildHook;
-    if (!installed) removeHooks();
-    return installed;
 }
 
-bool setConnectedGlassActive(bool active) {
-    if (active) {
-        if (!g_blockGraphicsForBlock) {
-            g_blockGraphicsForBlock = reinterpret_cast<BlockGraphicsForBlockFn>(bedrocktools::memory::resolve(
-                bedrocktools::memory::SignatureId::BlockGraphicsForBlock
-            ));
-        }
-        if (!g_blockGraphicsForBlock) return false;
-        if (!g_useNewTessellationHook) {
-            g_useNewTessellationHook = installHook(
-                bedrocktools::memory::SignatureId::BlockTessellatorPipelineUseNewTessellation,
-                reinterpret_cast<void*>(useNewTessellationDetour), &g_useNewTessellationOriginal);
-        }
-        if (!g_renderChunkBuilderBuildHook) {
-            g_renderChunkBuilderBuildHook = installHook(
-                bedrocktools::memory::SignatureId::RenderChunkBuilderBuild,
-                reinterpret_cast<void*>(renderChunkBuilderBuildDetour), &g_renderChunkBuilderBuildOriginal);
-        }
-        if (!g_vertexHook) {
-            g_vertexHook = installHook(
-                bedrocktools::memory::SignatureId::TessellatorVertex,
-                reinterpret_cast<void*>(vertexDetour), &g_vertexOriginal);
-        }
-        if (!g_useNewTessellationHook || !g_renderChunkBuilderBuildHook || !g_vertexHook) return false;
+std::uint32_t tint(std::uint32_t packed, const Blend& blend) {
+    if (blend.amount <= 0.001f) return packed;
+    const auto red = static_cast<float>(packed & 0xFF);
+    const auto green = static_cast<float>((packed >> 8) & 0xFF);
+    const auto blue = static_cast<float>((packed >> 16) & 0xFF);
+    const auto peak = std::max({red, green, blue});
+    const auto keep = 1.0f - blend.amount;
+    const auto channel = [peak, keep](float base, float color) {
+        return static_cast<std::uint32_t>(std::clamp(base * keep + peak * color + 0.5f, 0.0f, 255.0f));
+    };
+    return (packed & 0xFF000000u) | (channel(blue, blend.b) << 16)
+        | (channel(green, blend.g) << 8) | channel(red, blend.r);
+}
+
+void tintChunk(const core::terrain::Build& build, sdk::Tessellator& tessellator, const Lighting& lighting) {
+    auto& mesh = tessellator.meshData();
+    const auto positions = mesh.positions();
+    auto colors = mesh.colors();
+    if (positions.empty() || colors.size() != positions.size()) return;
+
+    const BlockPos origin = build.geometry->position();
+    if ((origin.x | origin.y | origin.z) & 15) return;
+    auto* region = build.builder->region();
+    if (!region) return;
+    LightField field(region, origin, lighting);
+    gather(*region, origin, static_cast<int>(std::ceil(15.0f * lighting.radiusScale)), field);
+    if (!field.finish()) return;
+    for (std::size_t index = 0; index < colors.size(); ++index) {
+        colors[index] = tint(colors[index], field.at(positions[index]));
     }
-    g_connectedGlassActive.store(active, std::memory_order_release);
+}
+
+void finishMesh(sdk::Tessellator* tessellator, float x, float y, float z) {
+    const auto* build = core::terrain::current();
+    if (build && tessellator && x == 0.0f && y == 0.0f && z == 0.0f && build->builder->tessellator() == tessellator) {
+        if (const auto lighting = currentLighting()) {
+            try {
+                tintChunk(*build, *tessellator, *lighting);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    }
+    originalOffset(tessellator, x, y, z);
+}
+
+void invalidate(sdk::RenderChunkCoordinator* coordinator, BlockPos min, BlockPos max, int reach) {
+    const BlockPos first = min + BlockPos{-reach, -reach, -reach};
+    const BlockPos last = max + BlockPos{reach, reach, reach};
+    setDirty(coordinator, &first, &last, true, false, false);
+}
+
+void blockChanged(sdk::RenderChunkCoordinator* coordinator, BlockSource* source, const BlockPos* pos,
+                  unsigned layer, const Block* block, const Block* oldBlock, int flags,
+                  const void* sync, std::uint8_t target, void* actor) {
+    originalBlockChanged(coordinator, source, pos, layer, block, oldBlock, flags, sync, target, actor);
+    if (target || layer != 0 || !source || !pos || block == oldBlock) return;
+    const auto lighting = currentLighting();
+    if (!lighting || coordinator->dimensionId() != source->dimensionId()) return;
+
+    const auto current = getEmitter(block);
+    const auto previous = getEmitter(oldBlock);
+    const bool changedEmitter = current != previous && (current.emission || previous.emission);
+    if (!changedEmitter && lighting->throughWalls) return;
+
+    const int emission = lighting->throughWalls ? std::max(current.emission, previous.emission) : 15;
+    const int reach = static_cast<int>(std::ceil(emission * lighting->radiusScale));
+    invalidate(coordinator, *pos, *pos, reach);
+}
+
+void subChunkLoaded(sdk::RenderChunkCoordinator* coordinator, void* source, const sdk::LevelChunk* chunk,
+                    std::int16_t sectionY, bool changedVisibility) {
+    originalSubChunkLoaded(coordinator, source, chunk, sectionY, changedVisibility);
+    const auto lighting = currentLighting();
+    if (!lighting || !chunk) return;
+
+    const auto* storage = chunk->primaryStorage(sectionY - (chunk->min().y >> 4));
+    if (!storage) return;
+    int emission = 0;
+    for (const auto* block : storage->palette()) {
+        emission = std::max(emission, getEmitter(block).emission);
+    }
+    if (!emission) return;
+    const auto pos = chunk->position();
+    const BlockPos first{pos.x * sectionSize, sectionY * sectionSize, pos.z * sectionSize};
+    const int reach = static_cast<int>(std::ceil(emission * lighting->radiusScale));
+    invalidate(coordinator, first, first + BlockPos{15, 15, 15}, reach);
+}
+
+template <class Function>
+bool installHook(SignatureId id, Function detour, Function& original, hooks::Handle& handle) {
+    if (handle) return true;
+    const auto address = memory::resolve(id);
+    if (!address) return false;
+    handle = hooks::install(reinterpret_cast<void*>(address), reinterpret_cast<void*>(detour),
+                            reinterpret_cast<void**>(&original));
+    return handle != nullptr;
+}
+
+void scheduleRebuild(std::chrono::milliseconds delay) {
+    rebuildAfter.store((Clock::now() + delay).time_since_epoch().count(), std::memory_order_release);
+}
+
+}
+
+bool install(const Settings& input) {
+    if (!core::terrain::install()) return false;
+    setDirty = reinterpret_cast<SetDirtyFn>(memory::resolve(SignatureId::RenderChunkCoordinatorSetDirty));
+    isSolid = reinterpret_cast<IsSolidFn>(memory::resolve(SignatureId::BlockSourceIsSolidBlockingBlock));
+    if (!setDirty || !isSolid
+        || !installHook(SignatureId::TessellatorSetPostTransformOffset, finishMesh, originalOffset, offsetHook)
+        || !installHook(SignatureId::RenderChunkCoordinatorOnBlockChanged, blockChanged, originalBlockChanged, blockChangeHook)
+        || !installHook(SignatureId::RenderChunkCoordinatorOnSubChunkLoaded, subChunkLoaded, originalSubChunkLoaded, subChunkLoadHook)) return false;
+    updateSettings(input);
+    setActive(true);
     return true;
 }
 
-bool install(const Settings& settings, bool active) {
-    applySettings(settings);
-    if (!installHooks()) return false;
-    g_enabled.store(active, std::memory_order_release);
-    g_rebuildDelayUpdates.store(0, std::memory_order_release);
-    return true;
+void setActive(bool enable) {
+    if (active.exchange(enable, std::memory_order_acq_rel) != enable) scheduleRebuild(std::chrono::milliseconds{0});
 }
 
-void setActive(bool active) {
-    g_enabled.store(active, std::memory_order_release);
-    clearSourceCache();
-    g_cacheBypassUpdates.store(0, std::memory_order_release);
-    g_rebuildDelayUpdates.store(0, std::memory_order_release);
-}
-
-void updateSettings(const Settings& settings) {
-    applySettings(settings);
-    if (g_enabled.load(std::memory_order_acquire)) {
-        g_rebuildDelayUpdates.store(0, std::memory_order_release);
+void updateSettings(const Settings& input) {
+    auto next = std::make_shared<Lighting>();
+    next->strength = std::isfinite(input.colorIntensity) ? std::clamp(input.colorIntensity, 0.0f, 1.0f) : 0.85f;
+    next->radiusScale = std::isfinite(input.lightSpread) ? std::clamp(input.lightSpread, 0.5f, 1.5f) : 1.0f;
+    next->throughWalls = input.lightThroughWalls;
+    const std::array<std::string_view, defaultColors.size()> custom{
+        input.redstoneColor, input.soulColor, input.seaColor, input.warmColor, input.purpleColor, input.greenColor
+    };
+    for (std::size_t index = 0; index < defaultColors.size(); ++index) {
+        next->colors[index] = unpackColor(input.customizeColors ? parseColor(custom[index], defaultColors[index]) : defaultColors[index]);
     }
+    const auto cool = next->colors[static_cast<std::size_t>(LightColor::Sea)];
+    next->colors[static_cast<std::size_t>(LightColor::Pale)] =
+        {0.76f + cool.x * 0.24f, 0.76f + cool.y * 0.24f, 0.76f + cool.z * 0.24f};
+    std::shared_ptr<const Lighting> updated = std::move(next);
+    std::atomic_store_explicit(&settings, std::move(updated), std::memory_order_release);
+    if (active.load(std::memory_order_acquire)) scheduleRebuild(std::chrono::milliseconds{160});
 }
 
-void onClientInstanceUpdate(void* clientInstance) {
-    if (!clientInstance || !g_enabled.load(std::memory_order_acquire)) return;
-    g_lastClientInstance.store(clientInstance, std::memory_order_release);
-    handleClientUpdate(clientInstance);
-}
-
-void shutdown() {
-    g_enabled.store(false, std::memory_order_release);
-    clearSourceCache();
-    g_cacheBypassUpdates.store(0, std::memory_order_release);
-    rebuildRenderChunks(g_lastClientInstance.load(std::memory_order_acquire));
-    removeHooks();
-    g_lastClientInstance.store(nullptr, std::memory_order_release);
+void onClientInstanceUpdate(sdk::ClientInstance* clientInstance) {
+    auto deadline = rebuildAfter.load(std::memory_order_acquire);
+    if (!deadline || deadline > Clock::now().time_since_epoch().count()) return;
+    if (!core::terrain::invalidateAll(clientInstance)) return;
+    rebuildAfter.compare_exchange_strong(deadline, 0, std::memory_order_acq_rel);
 }
 
 }

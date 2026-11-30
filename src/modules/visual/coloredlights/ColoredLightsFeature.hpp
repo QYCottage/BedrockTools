@@ -2,6 +2,8 @@
 
 #include <string>
 
+namespace bedrocktools::sdk { class ClientInstance; }
+
 namespace bedrocktools::feature::coloredlights {
 
 struct Settings {
@@ -17,11 +19,9 @@ struct Settings {
     std::string greenColor = "#72F29AFF";
 };
 
-bool install(const Settings& settings, bool active);
+bool install(const Settings& settings);
 void setActive(bool active);
 void updateSettings(const Settings& settings);
-void onClientInstanceUpdate(void* clientInstance);
-bool setConnectedGlassActive(bool active);
-void shutdown();
+void onClientInstanceUpdate(sdk::ClientInstance* clientInstance);
 
 }

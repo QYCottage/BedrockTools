@@ -48,7 +48,7 @@ struct Color {
   float b;
   float a;
 };
-} // namespace mce
+}
 
 using DrawDebugTextFn = void (*)(void *, const RectangleArea &, std::string &&,
                                  const mce::Color &, float, TextAlignment,
@@ -470,7 +470,7 @@ void drawTextHook(void *renderContext, Font &font,
                      alpha, alignment, measure, caret);
 }
 
-} // namespace
+}
 
 extern "C" __attribute__((used, noinline)) void *
 chatHeadsGetPlayerListReadOriginal() {
@@ -484,9 +484,6 @@ chatHeadsCapturePlayerListPacketAfterRead(const void *packet) {
 }
 
 #if defined(__aarch64__)
-// Bedrock::Result<void> is returned through AArch64's hidden x8 result pointer.
-// Preserve it while calling the original parser, then inspect the populated
-// packet.
 __asm__(".text\n"
         ".p2align 2\n"
         ".global chatHeadsPlayerListReadHook\n"

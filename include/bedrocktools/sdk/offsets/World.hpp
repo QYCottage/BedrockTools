@@ -33,6 +33,12 @@ inline constexpr int CanShowName = 14;
 inline constexpr int AlwaysShowName = 15;
 }
 
+namespace SynchedActorData {
+inline constexpr std::size_t mDirty = 0x18;
+inline constexpr std::size_t mPresent = 0x30;
+inline constexpr std::size_t MaxDataIds = 192;
+}
+
 namespace DataItem {
 inline constexpr std::size_t mType = 0x8;
 inline constexpr std::size_t mId = 0xA;
@@ -55,6 +61,29 @@ inline constexpr std::size_t mHitResultWrapper = 0x1D0;
 
 namespace GameMode {
 inline constexpr std::size_t mDestroyProgress = 0x24;
+}
+
+namespace BlockSource {
+inline constexpr std::size_t mMinHeight = 0x42;
+inline constexpr std::size_t mMaxHeight = 0x40;
+inline constexpr std::size_t GetChunkVtableIndex = 41;
+}
+
+namespace LevelChunk {
+inline constexpr std::size_t mMin = 0x38;
+inline constexpr std::size_t mPosition = 0x50;
+inline constexpr std::size_t mSubChunks = 0x180;
+}
+
+namespace SubChunk {
+inline constexpr std::size_t Size = 0x68;
+inline constexpr std::size_t mBlocksReadPtr = 0x30;
+}
+
+namespace SubChunkStorage {
+inline constexpr std::size_t PackedWordsVtableIndex = 20;
+inline constexpr std::size_t BitsPerElementVtableIndex = 21;
+inline constexpr std::size_t PaletteVtableIndex = 22;
 }
 
 namespace HitResult {

@@ -50,7 +50,6 @@ std::filesystem::path cachePath() {
     return configPath.parent_path() / "hive_maps_cache.json";
 }
 
-// Offline fallback
 void seedBundledMapsLocked() {
     auto &entry = gCache["bed"];
     if (!entry.maps.empty()) return;

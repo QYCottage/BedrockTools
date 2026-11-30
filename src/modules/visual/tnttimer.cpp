@@ -68,13 +68,13 @@ std::size_t getItemsSize(void* component) {
 }
 
 void markDataItemPresentAndDirty(void* component, std::size_t id) {
-    if (!component || id >= 192) return;
+    if (!component || id >= bedrocktools::sdk::offsets::SynchedActorData::MaxDataIds) return;
 
     auto* dirty = reinterpret_cast<std::uint64_t*>(
-        reinterpret_cast<std::uintptr_t>(component) + 0x18
+        reinterpret_cast<std::uintptr_t>(component) + bedrocktools::sdk::offsets::SynchedActorData::mDirty
     );
     auto* present = reinterpret_cast<std::uint64_t*>(
-        reinterpret_cast<std::uintptr_t>(component) + 0x30
+        reinterpret_cast<std::uintptr_t>(component) + bedrocktools::sdk::offsets::SynchedActorData::mPresent
     );
 
     const std::size_t word = id / 64;

@@ -160,6 +160,12 @@ enum class SignatureId : std::uint16_t {
     NoDisconnectAppSuspend,
     NoDisconnectAppResume,
     NoDisconnectTrimMemory,
+    TessellatorSetPostTransformOffset,
+    RenderChunkCoordinatorSetDirty,
+    RenderChunkCoordinatorOnBlockChanged,
+    RenderChunkCoordinatorOnSubChunkLoaded,
+    WebRTCNetworkPeerUpdate,
+    NetworkSystemOnNewOutgoingConnection,
     Count
 };
 

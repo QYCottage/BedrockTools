@@ -1,5 +1,3 @@
-// Tablist module — thanks to Kashifro
-// GitHub: https://github.com/Kashifro
 
 #include "tablist.hpp"
 #include "modules/ModuleRegistry.hpp"
@@ -16,7 +14,7 @@
 #include <unordered_set>
 
 constexpr int HEAD_TEX_SIZE = 64;
-using HeadPixels = std::array<uint8_t, HEAD_TEX_SIZE * HEAD_TEX_SIZE * 4>;
+using ExpandedHead = std::array<uint8_t, HEAD_TEX_SIZE * HEAD_TEX_SIZE * 4>;
 
 using GetRuntimeActorList_t = std::vector<void*>(*)(void*);
 using ActorIsPlayer_t = bool(*)(void*);
@@ -82,7 +80,7 @@ static const void* getSkinImageFromActor(void* actor) {
     return image;
 }
 
-static bool extractHeadFromActor(void* actor, HeadPixels& out) {
+static bool extractHeadFromActor(void* actor, TablistHeadPixels& out) {
     auto image = getSkinImageFromActor(actor);
     if (!image) return false;
 
@@ -96,46 +94,39 @@ static bool extractHeadFromActor(void* actor, HeadPixels& out) {
     }
 
     const auto scale = width / 64;
-    const int upScale = HEAD_TEX_SIZE / 8;
-    out.fill(0);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const auto row = static_cast<std::size_t>((8 + y) * scale + scale / 2) * width;
+            const auto* skin = pixels + (row + (8 + x) * scale + scale / 2) * 4;
+            const auto* hat = pixels + (row + (40 + x) * scale + scale / 2) * 4;
+            auto* output = out.data() + (y * 8 + x) * 4;
 
-    auto copyLayer = [&](int skinX, bool overlay) {
-        for (int y = 0; y < 8; ++y) {
-            for (int x = 0; x < 8; ++x) {
-                int srcX = skinX + x * static_cast<int>(scale) + static_cast<int>(scale / 2);
-                int srcY = 8 * static_cast<int>(scale) + y * static_cast<int>(scale) + static_cast<int>(scale / 2);
-                const auto* src = pixels + (static_cast<std::size_t>(srcY) * width + srcX) * 4;
-
-                for (int sy = 0; sy < upScale; ++sy) {
-                    for (int sx = 0; sx < upScale; ++sx) {
-                        auto* dst = out.data() + ((y * upScale + sy) * HEAD_TEX_SIZE + x * upScale + sx) * 4;
-                        if (!overlay) {
-                            std::memcpy(dst, src, 4);
-                            continue;
-                        }
-
-                        const auto alpha = src[3];
-                        if (alpha == 0) continue;
-                        if (alpha == 255) {
-                            std::memcpy(dst, src, 4);
-                            continue;
-                        }
-
-                        float a = alpha / 255.0f;
-                        float inverse = 1.0f - a;
-                        dst[0] = static_cast<uint8_t>(src[0] * a + dst[0] * inverse + 0.5f);
-                        dst[1] = static_cast<uint8_t>(src[1] * a + dst[1] * inverse + 0.5f);
-                        dst[2] = static_cast<uint8_t>(src[2] * a + dst[2] * inverse + 0.5f);
-                        dst[3] = 255;
-                    }
+            if (hat[3] == 0) {
+                std::memcpy(output, skin, 4);
+            } else if (hat[3] == 255) {
+                std::memcpy(output, hat, 4);
+            } else {
+                const auto alpha = hat[3] / 255.0f;
+                for (int channel = 0; channel < 3; ++channel) {
+                    output[channel] = static_cast<std::uint8_t>(hat[channel] * alpha + skin[channel] * (1.0f - alpha) + 0.5f);
                 }
+                output[3] = 255;
             }
         }
-    };
-
-    copyLayer(8 * static_cast<int>(scale), false);
-    copyLayer(40 * static_cast<int>(scale), true);
+    }
     return true;
+}
+
+static ExpandedHead expandHead(const TablistHeadPixels& pixels) {
+    ExpandedHead expanded{};
+    constexpr int scale = HEAD_TEX_SIZE / 8;
+    for (int y = 0; y < HEAD_TEX_SIZE; ++y) {
+        for (int x = 0; x < HEAD_TEX_SIZE; ++x) {
+            const auto* pixel = pixels.data() + ((y / scale) * 8 + x / scale) * 4;
+            std::memcpy(expanded.data() + (y * HEAD_TEX_SIZE + x) * 4, pixel, 4);
+        }
+    }
+    return expanded;
 }
 
 static std::string getActorName(void* actor) {
@@ -203,6 +194,7 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
     next.reserve(actors.size() + 1);
     std::unordered_set<void*> seen;
     seen.reserve(actors.size() + 1);
+    std::unordered_set<std::string> presentHeads;
 
     auto addPlayer = [&](void* actor, bool trustedPlayer) {
         if (!actor || !seen.emplace(actor).second) return;
@@ -213,9 +205,22 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
 
         auto imageKey = getActorImageKey(actor);
         if (m_showHeads) {
-            HeadPixels head{};
+            TablistHeadPixels head{};
             if (extractHeadFromActor(actor, head)) {
-                pl::modmenu::registerImage(imageKey, head, HEAD_TEX_SIZE, HEAD_TEX_SIZE);
+                presentHeads.insert(imageKey);
+                bool changed = false;
+                {
+                    std::scoped_lock lock(m_mutex);
+                    const auto found = m_uploadedHeads.find(imageKey);
+                    changed = found == m_uploadedHeads.end() || found->second != head;
+                }
+                if (changed) {
+                    const auto expanded = expandHead(head);
+                    if (pl::modmenu::registerImage(imageKey, expanded, HEAD_TEX_SIZE, HEAD_TEX_SIZE)) {
+                        std::scoped_lock lock(m_mutex);
+                        m_uploadedHeads.insert_or_assign(imageKey, head);
+                    }
+                }
             }
         }
 
@@ -230,6 +235,7 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
     });
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_uploadedHeads, [&](const auto& entry) { return !presentHeads.contains(entry.first); });
     m_players.swap(next);
 }
 
@@ -247,21 +253,22 @@ void TablistModule::onEnable() {
 void TablistModule::onDisable() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_players.clear();
+    m_uploadedHeads.clear();
 }
 
 void TablistModule::onFrame() {
     if (!enabled) return;
-    
+
     std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<PLModMenu_DrawCommand> cmds;
-    
+
     float startX = -20000.f - (m_colWidth / 2.f);
-    float startY = 20.f; 
+    float startY = 20.f;
     float rowHeight = m_textSize + 10.f;
     float headSize = m_textSize;
-    
+
     if (m_players.empty()) {
-        
+
         PLModMenu_DrawCommand bgCmd = {};
         bgCmd.type = PL_DRAW_RECT_FILLED;
         bgCmd.x = startX;
@@ -270,34 +277,34 @@ void TablistModule::onFrame() {
         bgCmd.h = rowHeight + 10.f;
         bgCmd.color = m_bgColorHex;
         cmds.push_back(bgCmd);
-        
+
         PLModMenu_DrawCommand txtCmd = {};
         txtCmd.type = PL_DRAW_TEXT;
         txtCmd.x = startX + 5.f;
         txtCmd.y = startY + 5.f + (rowHeight - m_textSize) / 2.f;
-        txtCmd.w = 0.f; 
+        txtCmd.w = 0.f;
         txtCmd.h = m_textSize;
         txtCmd.size = m_textSize;
         txtCmd.color = m_textColorHex;
         txtCmd.text = "Tablist (Empty)";
         cmds.push_back(txtCmd);
-        
+
         ::submitDrawCommands(moduleId, cmds);
         return;
     }
-    
+
     int numPlayers = (int)m_players.size();
     int cols = std::min(numPlayers, m_maxColumns);
     if (cols == 0) cols = 1;
     int rows = (numPlayers + cols - 1) / cols;
     if (rows == 0) rows = 1;
-    
+
     float totalWidth = cols * m_colWidth;
     float totalHeight = rows * rowHeight + 10.f;
-    
+
     startX = -20000.f - (totalWidth / 2.f);
-    startY = 20.f; 
-    
+    startY = 20.f;
+
     PLModMenu_DrawCommand bgCmd = {};
     bgCmd.type = PL_DRAW_RECT_FILLED;
     bgCmd.x = startX;
@@ -310,14 +317,14 @@ void TablistModule::onFrame() {
     for (int i = 0; i < numPlayers; ++i) {
         int row = i / cols;
         int col = i % cols;
-        
+
         float cellX = startX + col * m_colWidth;
         float cellY = startY + 5.f + row * rowHeight;
-        
+
         const auto& player = m_players[i];
-        
+
         float textX = cellX + 5.f;
-        
+
         if (m_showHeads) {
             PLModMenu_DrawCommand headCmd = {};
             headCmd.type = PL_DRAW_IMAGE;
@@ -325,26 +332,26 @@ void TablistModule::onFrame() {
             headCmd.y = cellY + (rowHeight - headSize) / 2.f;
             headCmd.w = headSize;
             headCmd.h = headSize;
-            headCmd.color = 0xFFFFFFFF; 
-            headCmd.imageId = player.imageId; 
+            headCmd.color = 0xFFFFFFFF;
+            headCmd.imageId = player.imageId;
             cmds.push_back(headCmd);
-            
+
             textX += headSize + 5.f;
         }
-        
+
         PLModMenu_DrawCommand txtCmd = {};
         txtCmd.type = PL_DRAW_TEXT;
         txtCmd.x = textX;
-        
+
         txtCmd.y = cellY + (rowHeight / 2.f) + (m_textSize / 2.f) - (m_textSize * 0.1f);
-        txtCmd.w = 0.f; 
+        txtCmd.w = 0.f;
         txtCmd.h = m_textSize;
         txtCmd.size = m_textSize;
         txtCmd.color = m_textColorHex;
         txtCmd.text = player.name.c_str();
         cmds.push_back(txtCmd);
     }
-    
+
     ::submitDrawCommands(moduleId, cmds);
 }
 
@@ -353,12 +360,12 @@ void TablistModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("hudPosX")) hudPosX = j["hudPosX"].get<float>();
     if (j.contains("hudPosY")) hudPosY = j["hudPosY"].get<float>();
     if (j.contains("isHudModule")) isHudModule = j["isHudModule"].get<bool>();
-    
+
     if (j.contains("m_textSize")) m_textSize = j["m_textSize"].get<float>();
     if (j.contains("m_colWidth")) m_colWidth = j["m_colWidth"].get<float>();
     if (j.contains("m_maxColumns")) m_maxColumns = j["m_maxColumns"].get<int>();
     if (j.contains("m_showHeads")) m_showHeads = j["m_showHeads"].get<bool>();
-    
+
     if (j.contains("textColorHex")) {
         std::string hexStr = j["textColorHex"].get<std::string>();
         if (hexStr.length() > 0 && hexStr[0] == '#') {
@@ -382,11 +389,11 @@ void TablistModule::saveConfig(nlohmann::json& j) {
     j["m_colWidth"] = m_colWidth;
     j["m_maxColumns"] = m_maxColumns;
     j["m_showHeads"] = m_showHeads;
-    
+
     char hexStr[10];
     snprintf(hexStr, sizeof(hexStr), "#%08X", m_textColorHex);
     j["textColorHex"] = std::string(hexStr);
-    
+
     snprintf(hexStr, sizeof(hexStr), "#%08X", m_bgColorHex);
     j["bgColorHex"] = std::string(hexStr);
 }

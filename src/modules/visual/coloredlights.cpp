@@ -28,22 +28,16 @@ ColoredLightsModule::ColoredLightsModule()
     hideInHudEditor = true;
 }
 
-ColoredLightsModule::~ColoredLightsModule() {
-    if (mInstalled) bedrocktools::feature::coloredlights::shutdown();
-}
-
 void ColoredLightsModule::onInit() {
     bedrocktools::events::bus().subscribe<bedrocktools::events::ClientInstanceUpdateEvent>(
-        [this](auto& event) {
-            if (enabled) {
-                bedrocktools::feature::coloredlights::onClientInstanceUpdate(event.clientInstance);
-            }
+        [](auto& event) {
+            bedrocktools::feature::coloredlights::onClientInstanceUpdate(event.clientInstance);
         });
 }
 
 void ColoredLightsModule::onEnable() {
     if (!mInstalled) {
-        mInstalled = bedrocktools::feature::coloredlights::install(mSettings, true);
+        mInstalled = bedrocktools::feature::coloredlights::install(mSettings);
         return;
     }
     bedrocktools::feature::coloredlights::updateSettings(mSettings);

@@ -1,5 +1,5 @@
 #include "connectedglass.hpp"
-#include "coloredlights/ColoredLightsFeature.hpp"
+#include "core/TerrainBuild.hpp"
 
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
@@ -26,14 +26,8 @@ enum class GlassFace : uint8_t { Down = 0, Up, North, South, West, East };
 enum class TextureEdge : uint8_t { U0, U1, V0, V1 };
 enum class GlassShape : uint8_t { None, Block, Pane };
 
-struct Vec3Raw { float x, y, z; };
-
-struct BlockPosRaw {
-    int32_t x, y, z;
-    friend BlockPosRaw operator+(const BlockPosRaw& a, const BlockPosRaw& b) {
-        return {a.x + b.x, a.y + b.y, a.z + b.z};
-    }
-};
+using Vec3Raw = bedrocktools::sdk::Vec3;
+using BlockPosRaw = bedrocktools::sdk::BlockPos;
 using BlockOffset = BlockPosRaw;
 
 struct GlassInfo {
@@ -66,7 +60,9 @@ using BlockSourceGetBlockFn = const void* (*)(void*, const BlockPosRaw*, int32_t
 using BlockSourceIsSolidBlockingBlockFn = bool (*)(void*, const BlockPosRaw*);
 using TextureUVCopyCtorFn = void* (*)(void*, const void*);
 using TextureUVDtorFn = void (*)(void*);
-using SetAllDirtyFn = void (*)(void*, bool, bool);
+using PipelineFn = bool (*)(const void*, bool);
+using BlockGraphicsFn = const void* (*)(const void*);
+using VertexFn = void (*)(void*, float, float, float);
 
 std::atomic_bool g_enabled{false};
 std::atomic_bool g_rebuildPending{false};
@@ -100,7 +96,11 @@ BlockSourceGetBlockFn g_getBlock = nullptr;
 BlockSourceIsSolidBlockingBlockFn g_isSolidBlockingBlock = nullptr;
 TextureUVCopyCtorFn g_textureCopyCtor = nullptr;
 TextureUVDtorFn g_textureDtor = nullptr;
-SetAllDirtyFn g_setAllDirty = nullptr;
+BlockGraphicsFn g_blockGraphics = nullptr;
+PipelineFn g_pipelineOriginal = nullptr;
+VertexFn g_vertexOriginal = nullptr;
+bedrocktools::hooks::Handle g_pipelineHook = nullptr;
+bedrocktools::hooks::Handle g_vertexHook = nullptr;
 
 thread_local PaneRenderContext g_paneRc;
 
@@ -224,12 +224,12 @@ bool shouldCropEdge(
 }
 
 constexpr BlockOffset kEdgeDirs[6][4] = {
-    {{-1, 0, 0}, {1, 0, 0}, {0, 0, 1}, {0, 0, -1}},   // Down
-    {{-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}},   // Up
-    {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}},   // North
-    {{-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}},   // South
-    {{0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, -1, 0}},   // West
-    {{0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}},   // East
+    {{-1, 0, 0}, {1, 0, 0}, {0, 0, 1}, {0, 0, -1}},
+    {{-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}},
+    {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}},
+    {{-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}},
+    {{0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, -1, 0}},
+    {{0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}},
 };
 
 CropEdges getCropEdges(void* region, const BlockPosRaw& pos, const GlassInfo& current, GlassFace face) {
@@ -477,6 +477,26 @@ void adjustTessellatorVertex(void* tess, float x, float z) {
     }
 }
 
+bool pipelineDetour(const void* block, bool onlyNew) {
+    const bool native = g_pipelineOriginal(block, onlyNew);
+    if (!native || !block || !bedrocktools::core::terrain::current() || !g_enabled.load(std::memory_order_relaxed))
+        return native;
+
+    const auto* name = static_cast<const bedrocktools::sdk::Block*>(block)->fullName();
+    if (!name || name->size() > 256 || !name->starts_with("minecraft:")) return native;
+    const auto info = classifyGlassName(*name, block);
+    if (!shapeEnabled(info)) return native;
+    const void* graphics = g_blockGraphics(block);
+    if (!graphics) return native;
+    const auto shape = field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape);
+    return !(shape == 0 || shape == 67 || shape == 93 || shape == 117 || shape == 18 || shape == 87);
+}
+
+void vertexDetour(void* tessellator, float x, float y, float z) {
+    if (g_paneRc.active && g_enabled.load(std::memory_order_relaxed)) adjustTessellatorVertex(tessellator, x, z);
+    g_vertexOriginal(tessellator, x, y, z);
+}
+
 template <typename Fn>
 bedrocktools::hooks::Handle installHook(bedrocktools::memory::SignatureId id, void* detour, Fn* original) {
     const uintptr_t address = bedrocktools::memory::resolve(id);
@@ -484,48 +504,11 @@ bedrocktools::hooks::Handle installHook(bedrocktools::memory::SignatureId id, vo
     return bedrocktools::hooks::install(reinterpret_cast<void*>(address), detour, reinterpret_cast<void**>(original));
 }
 
-bool rebuildRenderChunks(void* clientInstance) {
-    if (!clientInstance || !g_setAllDirty) return false;
-
-    void* levelRenderer = field<void*>(clientInstance, bedrocktools::sdk::offsets::ClientInstance::mLevelRenderer);
-    if (!levelRenderer) return false;
-
-    void* node = field<void*>(
-        levelRenderer,
-        bedrocktools::sdk::offsets::LevelRenderer::mRenderChunkCoordinators
-            + bedrocktools::sdk::offsets::HashTable::mFirstNode
-    );
-
-    bool rebuilt = false;
-    size_t visited = 0;
-    while (node && visited++ < bedrocktools::sdk::offsets::RenderChunkCoordinator::MaxNodes) {
-        void* next = field<void*>(node, bedrocktools::sdk::offsets::HashNode::mNext);
-        void* coordinator = field<void*>(node, bedrocktools::sdk::offsets::HashNode::mValuePointer);
-        if (coordinator) {
-            g_setAllDirty(coordinator, true, false);
-            rebuilt = true;
-        }
-        node = next;
-    }
-    return rebuilt;
+void rebuildPendingMeshes(bedrocktools::sdk::ClientInstance* client) {
+    if (!g_rebuildPending.exchange(false, std::memory_order_acq_rel)) return;
+    if (!bedrocktools::core::terrain::invalidateAll(client)) g_rebuildPending.store(true, std::memory_order_release);
 }
 
-}
-
-bool ConnectedGlassUsesLegacyTessellation(const void* block) {
-    if (!g_enabled.load(std::memory_order_acquire)) return false;
-    return shapeEnabled(classifyGlass(block));
-}
-
-void ConnectedGlassAdjustTessellatorVertex(void* tessellator, float x, float z) {
-    if (g_enabled.load(std::memory_order_relaxed)) adjustTessellatorVertex(tessellator, x, z);
-}
-
-void ConnectedGlassHandleClientInstanceUpdate(void* clientInstance) {
-    if (!g_rebuildPending.load(std::memory_order_acquire)) return;
-    if (rebuildRenderChunks(clientInstance)) {
-        g_rebuildPending.store(false, std::memory_order_release);
-    }
 }
 
 ConnectedGlassModule::ConnectedGlassModule()
@@ -537,7 +520,6 @@ ConnectedGlassModule::ConnectedGlassModule()
 
 ConnectedGlassModule::~ConnectedGlassModule() {
     g_enabled.store(false, std::memory_order_relaxed);
-    bedrocktools::feature::coloredlights::setConnectedGlassActive(false);
 }
 
 void ConnectedGlassModule::applySettings() {
@@ -564,7 +546,16 @@ void ConnectedGlassModule::installHooks() {
     g_isSolidBlockingBlock = reinterpret_cast<BlockSourceIsSolidBlockingBlockFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceIsSolidBlockingBlock));
     g_textureCopyCtor = reinterpret_cast<TextureUVCopyCtorFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TextureUVCoordinateSetCopyCtor));
     g_textureDtor = reinterpret_cast<TextureUVDtorFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TextureUVCoordinateSetDtor));
-    g_setAllDirty = reinterpret_cast<SetAllDirtyFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderChunkCoordinatorSetAllDirty));
+    g_blockGraphics = reinterpret_cast<BlockGraphicsFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockGraphicsForBlock));
+    if (!g_blockGraphics || !bedrocktools::core::terrain::install()) return;
+    if (!g_pipelineHook) {
+        g_pipelineHook = installHook(bedrocktools::memory::SignatureId::BlockTessellatorPipelineUseNewTessellation,
+            reinterpret_cast<void*>(pipelineDetour), &g_pipelineOriginal);
+    }
+    if (!g_vertexHook) {
+        g_vertexHook = installHook(bedrocktools::memory::SignatureId::TessellatorVertex,
+            reinterpret_cast<void*>(vertexDetour), &g_vertexOriginal);
+    }
 
     for (size_t i = 0; i < 6; ++i) {
         if (!g_faceHooks[i].handle) {
@@ -587,30 +578,27 @@ void ConnectedGlassModule::installHooks() {
             reinterpret_cast<void*>(bgGetTextureDetour), &g_bgGetTextureOriginal);
     }
 
-    m_hooked = g_getBlock && g_isSolidBlockingBlock && g_textureCopyCtor && g_textureDtor && g_setAllDirty;
+    m_hooked = g_getBlock && g_isSolidBlockingBlock && g_textureCopyCtor && g_textureDtor && g_pipelineHook && g_vertexHook;
     for (const auto& h : g_faceHooks) m_hooked = m_hooked && h.handle;
     m_hooked = m_hooked && g_paneTessHook && g_bgGetTextureHook;
 }
 
 void ConnectedGlassModule::onInit() {
     applySettings();
-    installHooks();
     bedrocktools::events::bus().subscribe<bedrocktools::events::ClientInstanceUpdateEvent>([](auto& event) {
-        ConnectedGlassHandleClientInstanceUpdate(event.clientInstance);
+        rebuildPendingMeshes(event.clientInstance);
     });
 }
 
 void ConnectedGlassModule::onEnable() {
     applySettings();
     if (!m_hooked) installHooks();
-    const bool active = m_hooked && bedrocktools::feature::coloredlights::setConnectedGlassActive(true);
-    g_enabled.store(active, std::memory_order_release);
-    if (active) g_rebuildPending.store(true, std::memory_order_release);
+    g_enabled.store(m_hooked, std::memory_order_release);
+    if (m_hooked) g_rebuildPending.store(true, std::memory_order_release);
 }
 
 void ConnectedGlassModule::onDisable() {
     g_enabled.store(false, std::memory_order_release);
-    bedrocktools::feature::coloredlights::setConnectedGlassActive(false);
     if (m_hooked) g_rebuildPending.store(true, std::memory_order_release);
 }
 

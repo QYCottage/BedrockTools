@@ -373,6 +373,8 @@ struct MotionBlurModule::State {
     GLenum depthFormat = 0;
     GLint worldFramebuffer = -1;
     GLint sceneStartProgram = 0;
+    EGLint sceneSurfaceWidth = 0;
+    EGLint sceneSurfaceHeight = 0;
     GLenum rejectedDepthFormat = 0;
     bool sceneStarted = false;
     bool processed = false;
@@ -576,18 +578,26 @@ void MotionBlurModule::beforeClear(unsigned int mask) {
         state.releaseRequested.store(false, std::memory_order_release);
     }
     if (!m_active.load(std::memory_order_acquire) || !state.worldActive.load(std::memory_order_acquire)) return;
-    if (!(mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT))) return;
+    const bool colorClear = (mask & GL_COLOR_BUFFER_BIT) != 0;
+    if (!colorClear && (!(mask & GL_DEPTH_BUFFER_BIT) || !state.sceneStarted || state.processed)) return;
     EGLContext context = eglGetCurrentContext();
     EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
     EGLDisplay display = eglGetCurrentDisplay();
     if (context == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE || display == EGL_NO_DISPLAY) return;
-    GLint major = 0;
-    glGetIntegerv(GL_MAJOR_VERSION, &major);
-    if (major < 3) return;
+    const bool sameSurface = state.context == context && state.surface == surface;
+    if (sameSurface && state.processed) return;
+    if (state.context != context) {
+        GLint major = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        if (major < 3) return;
+    }
     GLint viewport[4]{};
     glGetIntegerv(GL_VIEWPORT, viewport);
-    EGLint width = 0, height = 0;
-    if (!eglQuerySurface(display, surface, EGL_WIDTH, &width) || !eglQuerySurface(display, surface, EGL_HEIGHT, &height)) return;
+    EGLint width = state.sceneSurfaceWidth;
+    EGLint height = state.sceneSurfaceHeight;
+    if ((colorClear || !sameSurface)
+        && (!eglQuerySurface(display, surface, EGL_WIDTH, &width)
+            || !eglQuerySurface(display, surface, EGL_HEIGHT, &height))) return;
     if (viewport[0] != 0 || viewport[1] != 0 || viewport[2] != width || viewport[3] != height || width < 64 || height < 64) return;
     GLint scissor[4]{};
     if (glIsEnabled(GL_SCISSOR_TEST)) {
@@ -597,7 +607,7 @@ void MotionBlurModule::beforeClear(unsigned int mask) {
     GLint targetDepthBits = 0;
     glGetIntegerv(GL_DEPTH_BITS, &targetDepthBits);
     if (targetDepthBits == 0) return;
-    if (state.context != context || state.surface != surface) {
+    if (!sameSurface) {
         if (state.context == context) state.release();
         else state.forget();
         state.context = context;
@@ -614,9 +624,11 @@ void MotionBlurModule::beforeClear(unsigned int mask) {
     }
     GLint framebuffer = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-    if (mask & GL_COLOR_BUFFER_BIT) {
+    if (colorClear) {
         if (!state.processed) {
             state.sceneStarted = true;
+            state.sceneSurfaceWidth = width;
+            state.sceneSurfaceHeight = height;
             state.worldFramebuffer = framebuffer;
             glGetIntegerv(GL_CURRENT_PROGRAM, &state.sceneStartProgram);
         }
@@ -662,11 +674,10 @@ void MotionBlurModule::beforeClear(unsigned int mask) {
     const glm::mat4 previousProjection = state.projectionValid ? state.projection : projection;
     state.projection = projection;
     state.projectionValid = nativeProjection;
-    GLint depthBits = 0, stencilBits = 0;
-    glGetIntegerv(GL_DEPTH_BITS, &depthBits);
-    glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
-    GLenum depthFormat = !useDepth || !nativeProjection || depthBits == 0 ? 0 : depthBits <= 16 ? GL_DEPTH_COMPONENT16 :
-        depthBits <= 24 ? (stencilBits ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT24) :
+    GLint stencilBits = 0;
+    if (useDepth && nativeProjection && targetDepthBits > 16) glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
+    GLenum depthFormat = !useDepth || !nativeProjection ? 0 : targetDepthBits <= 16 ? GL_DEPTH_COMPONENT16 :
+        targetDepthBits <= 24 ? (stencilBits ? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT24) :
         (stencilBits ? GL_DEPTH32F_STENCIL8 : GL_DEPTH_COMPONENT32F);
     if (depthFormat == state.rejectedDepthFormat) depthFormat = 0;
     if (framebuffer) {
