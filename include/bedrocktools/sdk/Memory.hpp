@@ -9,6 +9,16 @@
 
 namespace bedrocktools::sdk {
 
+inline std::uintptr_t followArm64Call(std::uintptr_t address) {
+    if (!address) return 0;
+    std::uint32_t instruction;
+    std::memcpy(&instruction, reinterpret_cast<const void*>(address), sizeof(instruction));
+    if ((instruction & 0xfc000000u) != 0x94000000u) return 0;
+    const auto immediate = static_cast<std::int64_t>(instruction & 0x03ffffffu);
+    const auto offset = (immediate >= 0x02000000 ? immediate - 0x04000000 : immediate) * 4;
+    return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(address) + offset);
+}
+
 inline bool makeWritableExecutable(void* address, std::size_t size) {
     if (!address || size == 0) return false;
     const long pageSizeValue = sysconf(_SC_PAGESIZE);

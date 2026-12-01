@@ -15,8 +15,16 @@ public:
         return field<std::vector<Vec3>>(this, offsets::MeshData::mPositions);
     }
 
+    std::span<Vec3> mutablePositions() {
+        return field<std::vector<Vec3>>(this, offsets::MeshData::mPositions);
+    }
+
     std::span<std::uint32_t> colors() {
         return field<std::vector<std::uint32_t>>(this, offsets::MeshData::mColors);
+    }
+
+    std::span<Vec2> textureUVs() {
+        return field<std::vector<Vec2>>(this, offsets::MeshData::mTextureUVs);
     }
 };
 

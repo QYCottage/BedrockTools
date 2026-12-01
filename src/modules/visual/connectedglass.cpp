@@ -5,6 +5,7 @@
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/render/Block.hpp>
+#include <bedrocktools/sdk/render/ChunkMesh.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 
@@ -17,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -44,13 +46,31 @@ struct CropEdges {
 
 struct UvBounds { float u0, v0, u1, v1; };
 
+struct PaneJoin {
+    GlassShape shape = GlassShape::None;
+    bedrocktools::sdk::ThinFenceConnections connections;
+    bool valid() const { return shape != GlassShape::None; }
+
+    bool covers(const Vec3Raw& vertex, const Vec3Raw& origin) const {
+        if (shape == GlassShape::Block) return true;
+        if (shape != GlassShape::Pane) return false;
+        constexpr float radius = 0.0635f + 1.0e-4f;
+        const float x = vertex.x - origin.x - 0.5f;
+        const float z = vertex.z - origin.z - 0.5f;
+        const bool centerX = std::abs(x) <= radius;
+        const bool centerZ = std::abs(z) <= radius;
+        return (centerX && (centerZ || (z < 0.0f ? connections.north : connections.south)))
+            || (centerZ && (x < 0.0f ? connections.west : connections.east));
+    }
+};
+
 struct PaneRenderContext {
     bool active = false;
-    void* tess = nullptr;
     BlockPosRaw pos{};
-    CropEdges eastWest{}, northSouth{}, vertical{};
-    UvBounds source{};
-    bool haveSource = false;
+    CropEdges eastWest{}, northSouth{};
+    PaneJoin above, below;
+    std::optional<Vec3Raw> origin;
+    std::array<std::optional<UvBounds>, 2> textures;
 };
 
 using FaceFn = void (*)(void*, void*, const void*, const Vec3Raw*, const void*);
@@ -62,7 +82,6 @@ using TextureUVCopyCtorFn = void* (*)(void*, const void*);
 using TextureUVDtorFn = void (*)(void*);
 using PipelineFn = bool (*)(const void*, bool);
 using BlockGraphicsFn = const void* (*)(const void*);
-using VertexFn = void (*)(void*, float, float, float);
 
 std::atomic_bool g_enabled{false};
 std::atomic_bool g_rebuildPending{false};
@@ -98,9 +117,7 @@ TextureUVCopyCtorFn g_textureCopyCtor = nullptr;
 TextureUVDtorFn g_textureDtor = nullptr;
 BlockGraphicsFn g_blockGraphics = nullptr;
 PipelineFn g_pipelineOriginal = nullptr;
-VertexFn g_vertexOriginal = nullptr;
 bedrocktools::hooks::Handle g_pipelineHook = nullptr;
-bedrocktools::hooks::Handle g_vertexHook = nullptr;
 
 thread_local PaneRenderContext g_paneRc;
 
@@ -168,7 +185,9 @@ bool compatibleGlass(const GlassInfo& current, const GlassInfo& neighbor) {
     if (!current.valid() || !neighbor.valid() || !shapeEnabled(current) || !shapeEnabled(neighbor)) return false;
     if (current.shape != neighbor.shape && !g_connectPanesToBlocks.load(std::memory_order_relaxed)) return false;
     if (g_connectDifferentColors.load(std::memory_order_relaxed)) return true;
-    if (current.shape == neighbor.shape && current.identity && neighbor.identity) {
+    const bool legacyColor = current.name == "stained_glass" || current.name == "stained_glass_pane"
+        || current.name == "hard_stained_glass" || current.name == "hard_stained_glass_pane";
+    if (legacyColor && current.shape == neighbor.shape && current.identity && neighbor.identity) {
         return current.identity == neighbor.identity;
     }
     return shapeIndependentName(current) == shapeIndependentName(neighbor);
@@ -248,6 +267,7 @@ bool paneNeighborConnected(void* region, const BlockPosRaw& pos, const GlassInfo
 }
 
 CropEdges paneCropAxis(void* region, const BlockPosRaw& pos, const GlassInfo& current, int dx0, int dz0, int dx1, int dz1) {
+    if (!g_affectSideFaces.load(std::memory_order_relaxed) || !g_removeFlatBorders.load(std::memory_order_relaxed)) return {};
     return {
         paneNeighborConnected(region, pos, current, dx0, dz0),
         paneNeighborConnected(region, pos, current, dx1, dz1),
@@ -255,11 +275,15 @@ CropEdges paneCropAxis(void* region, const BlockPosRaw& pos, const GlassInfo& cu
     };
 }
 
-CropEdges paneCropVertical(void* region, const BlockPosRaw& pos, const GlassInfo& current) {
-    const auto connected = [&](int dy) {
-        return compatibleGlass(current, classifyGlass(getBlock(region, {pos.x, pos.y + dy, pos.z})));
-    };
-    return {false, false, connected(1), connected(-1)};
+PaneJoin paneJoin(void* region, const BlockPosRaw& pos, const GlassInfo& current, int dy) {
+    if (!g_removeFlatBorders.load(std::memory_order_relaxed)
+        || g_borderWidth.load(std::memory_order_relaxed) <= 0.0f) return {};
+    const auto* block = getBlock(region, {pos.x, pos.y + dy, pos.z});
+    const auto neighbor = classifyGlass(block);
+    if (!compatibleGlass(current, neighbor)) return {};
+    if (neighbor.shape == GlassShape::Block) return {GlassShape::Block, {}};
+    const auto connections = static_cast<const bedrocktools::sdk::Block*>(block)->thinFenceConnections();
+    return connections ? PaneJoin{GlassShape::Pane, *connections} : PaneJoin{};
 }
 
 float remapCroppedUv(float value, float start, float end, bool cropStart, bool cropEnd) {
@@ -414,67 +438,143 @@ constexpr std::array<FaceFn, 6> kFaceTrampolines = {
     &faceHookTrampoline<GlassFace::East>,
 };
 
+const UvBounds* paneTexture(std::span<const bedrocktools::sdk::Vec2> quad) {
+    for (auto texture = g_paneRc.textures.rbegin(); texture != g_paneRc.textures.rend(); ++texture) {
+        if (!*texture) continue;
+        const auto& source = **texture;
+        if (std::abs(source.u1 - source.u0) < 1.0e-7f || std::abs(source.v1 - source.v0) < 1.0e-7f) continue;
+        if (std::all_of(quad.begin(), quad.end(), [&](const auto& uv) {
+            return inUvRange(uv.x, source.u0, source.u1) && inUvRange(uv.y, source.v0, source.v1);
+        })) return &source;
+    }
+    return nullptr;
+}
+
+void adjustPaneMesh(bedrocktools::sdk::Tessellator& tessellator, std::size_t first) {
+    if (!g_paneRc.eastWest.any() && !g_paneRc.northSouth.any()
+        && !g_paneRc.above.valid() && !g_paneRc.below.valid()) return;
+    auto& mesh = tessellator.meshData();
+    auto positions = mesh.mutablePositions();
+    auto uvs = mesh.textureUVs();
+    if (positions.size() != uvs.size() || first > positions.size() || (positions.size() - first) % 4) return;
+
+    const bool sideFaces = g_affectSideFaces.load(std::memory_order_relaxed);
+    for (std::size_t index = first; index < positions.size(); index += 4) {
+        auto vertices = positions.subspan(index, 4);
+        auto quad = uvs.subspan(index, 4);
+        const auto* source = paneTexture(quad);
+        if (!source) continue;
+        const auto covered = [&](const PaneJoin& join) {
+            return join.valid() && (!g_paneRc.origin || std::all_of(vertices.begin(), vertices.end(),
+                [&](const auto& vertex) { return join.covers(vertex, *g_paneRc.origin); }));
+        };
+        const bool coveredAbove = covered(g_paneRc.above);
+        const bool coveredBelow = covered(g_paneRc.below);
+        const auto [low, high] = std::minmax_element(vertices.begin(), vertices.end(),
+            [](const auto& left, const auto& right) { return left.y < right.y; });
+        const auto joinVertex = [&](auto& vertex) {
+            if (!g_paneRc.origin) return;
+            const auto& origin = *g_paneRc.origin;
+            constexpr float tolerance = 0.005f;
+            if (std::abs(vertex.y - (origin.y + 1.0f)) < tolerance && g_paneRc.above.covers(vertex, origin))
+                vertex.y = origin.y + 1.0f;
+            else if (std::abs(vertex.y - origin.y) < tolerance && g_paneRc.below.covers(vertex, origin))
+                vertex.y = origin.y;
+        };
+        if (high->y - low->y < 1.0e-4f) {
+            if (!g_paneRc.origin) continue;
+            const bool upper = std::abs(low->y - (g_paneRc.origin->y + 1.0f)) < 0.005f;
+            const bool lower = std::abs(low->y - g_paneRc.origin->y) < 0.005f;
+            if (upper && g_affectTopFace.load(std::memory_order_relaxed)) {
+                if (coveredAbove) std::fill(vertices.begin() + 1, vertices.end(), vertices.front());
+                else if (sideFaces) for (auto& vertex : vertices) joinVertex(vertex);
+            } else if (lower && g_affectBottomFace.load(std::memory_order_relaxed)) {
+                if (coveredBelow) std::fill(vertices.begin() + 1, vertices.end(), vertices.front());
+                else if (sideFaces) for (auto& vertex : vertices) joinVertex(vertex);
+            }
+            continue;
+        }
+        if (!sideFaces) continue;
+
+        const auto [minX, maxX] = std::minmax_element(vertices.begin(), vertices.end(),
+            [](const auto& left, const auto& right) { return left.x < right.x; });
+        const auto [minZ, maxZ] = std::minmax_element(vertices.begin(), vertices.end(),
+            [](const auto& left, const auto& right) { return left.z < right.z; });
+        const bool alongX = maxX->x - minX->x > maxZ->z - minZ->z;
+        const auto& horizontal = alongX ? g_paneRc.eastWest : g_paneRc.northSouth;
+        const float center = alongX ? (maxX->x + minX->x) * 0.5f : (maxZ->z + minZ->z) * 0.5f;
+        const float centerY = (low->y + high->y) * 0.5f;
+        float directionU = 0.0f;
+        float directionV = 0.0f;
+        for (std::size_t vertex = 0; vertex < 4; ++vertex) {
+            const float u = (quad[vertex].x - source->u0) / (source->u1 - source->u0);
+            const float v = (quad[vertex].y - source->v0) / (source->v1 - source->v0);
+            directionU += (u - 0.5f) * ((alongX ? vertices[vertex].x : vertices[vertex].z) - center);
+            directionV += (v - 0.5f) * (vertices[vertex].y - centerY);
+        }
+        const bool cropU0 = directionU > 0.0f ? horizontal.u0 : horizontal.u1;
+        const bool cropU1 = directionU > 0.0f ? horizontal.u1 : horizontal.u0;
+        const bool cropV0 = directionV < 0.0f ? coveredAbove : coveredBelow;
+        const bool cropV1 = directionV < 0.0f ? coveredBelow : coveredAbove;
+        for (auto& uv : quad) {
+            if (std::abs(directionU) > 1.0e-7f)
+                uv.x = remapCroppedUv(uv.x, source->u0, source->u1, cropU0, cropU1);
+            if (std::abs(directionV) > 1.0e-7f)
+                uv.y = remapCroppedUv(uv.y, source->v0, source->v1, cropV0, cropV1);
+        }
+        for (auto& vertex : vertices) joinVertex(vertex);
+    }
+}
+
 bool paneTessDetour(void* tess, void* meshtess, const void* block, const BlockPosRaw* pos, int32_t layer) {
     if (!g_paneTessOriginal) return false;
 
-    bool shouldIntercept = false;
+    GlassInfo current;
     if (g_enabled.load(std::memory_order_relaxed)
-        && tess && block && pos && g_getBlock && g_isSolidBlockingBlock) {
-        const GlassInfo current = classifyGlass(block);
-        if (current.valid() && current.shape == GlassShape::Pane
-            && g_connectGlassPanes.load(std::memory_order_relaxed)) {
-            shouldIntercept = true;
-        }
-    }
-
-    const PaneRenderContext saved = g_paneRc;
-    if (shouldIntercept) {
+        && tess && meshtess && block && pos && g_getBlock && g_isSolidBlockingBlock
+        && g_connectGlassPanes.load(std::memory_order_relaxed)) current = classifyGlass(block);
+    const bool intercept = current.shape == GlassShape::Pane;
+    struct RestoreContext {
+        PaneRenderContext saved = std::exchange(g_paneRc, {});
+        ~RestoreContext() { g_paneRc = saved; }
+    } restore;
+    std::size_t first = 0;
+    if (intercept) {
         void* region = field<void*>(tess, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
-        const GlassInfo current = classifyGlass(block);
         g_paneRc = {
-            true, meshtess, *pos,
+            true, *pos,
             paneCropAxis(region, *pos, current, -1, 0, 1, 0),
-            paneCropAxis(region, *pos, current, 0, 1, 0, -1),
-            paneCropVertical(region, *pos, current),
-            {}, false,
+            paneCropAxis(region, *pos, current, 0, -1, 0, 1),
+            paneJoin(region, *pos, current, 1), paneJoin(region, *pos, current, -1), {}, {},
         };
+        const auto* build = bedrocktools::core::terrain::current();
+        if (build && build->builder && build->geometry && build->builder->tessellator() == meshtess) {
+            const auto chunk = build->geometry->position();
+            g_paneRc.origin = Vec3Raw{static_cast<float>(pos->x - chunk.x), static_cast<float>(pos->y - chunk.y),
+                                     static_cast<float>(pos->z - chunk.z)};
+        }
+        first = static_cast<bedrocktools::sdk::Tessellator*>(meshtess)->meshData().positions().size();
     }
     const bool result = g_paneTessOriginal(tess, meshtess, block, pos, layer);
-    g_paneRc = saved;
+    if (intercept) adjustPaneMesh(*static_cast<bedrocktools::sdk::Tessellator*>(meshtess), first);
     return result;
 }
 
 const void* bgGetTextureDetour(void* bgThis, const BlockPosRaw* pos, size_t faceIdx, uint32_t variant) {
     if (!g_bgGetTextureOriginal) return nullptr;
     const void* result = g_bgGetTextureOriginal(bgThis, pos, faceIdx, variant);
-    if (!g_paneRc.active || !result) return result;
-    if (faceIdx == 0 && !g_paneRc.haveSource) {
-        g_paneRc.source = {
+    if (!g_paneRc.active || !result || !pos || (faceIdx != 0 && faceIdx != 5)
+        || pos->x != g_paneRc.pos.x || pos->y != g_paneRc.pos.y || pos->z != g_paneRc.pos.z) return result;
+    auto& source = g_paneRc.textures[faceIdx == 0 ? 0 : 1];
+    if (!source) {
+        source = UvBounds{
             field<float>(result, bedrocktools::sdk::offsets::TextureUVCoordinateSet::mU0),
             field<float>(result, bedrocktools::sdk::offsets::TextureUVCoordinateSet::mV0),
             field<float>(result, bedrocktools::sdk::offsets::TextureUVCoordinateSet::mU1),
             field<float>(result, bedrocktools::sdk::offsets::TextureUVCoordinateSet::mV1),
         };
-        g_paneRc.haveSource = true;
     }
     return result;
-}
-
-void adjustTessellatorVertex(void* tess, float x, float z) {
-    if (g_paneRc.active && g_paneRc.haveSource && g_paneRc.tess == tess) {
-        float& u = field<float>(tess, bedrocktools::sdk::offsets::Tessellator::mTextureU);
-        float& v = field<float>(tess, bedrocktools::sdk::offsets::Tessellator::mTextureV);
-        const UvBounds& src = g_paneRc.source;
-        if (inUvRange(u, src.u0, src.u1) && inUvRange(v, src.v0, src.v1)) {
-            const float dx = std::abs(x - (static_cast<float>(g_paneRc.pos.x) + 0.5f));
-            const float dz = std::abs(z - (static_cast<float>(g_paneRc.pos.z) + 0.5f));
-            if (std::abs(dx - dz) > 0.01f) {
-                const CropEdges& edges = dx > dz ? g_paneRc.eastWest : g_paneRc.northSouth;
-                u = remapCroppedUv(u, src.u0, src.u1, edges.u0, edges.u1);
-            }
-            v = remapCroppedUv(v, src.v0, src.v1, g_paneRc.vertical.v0, g_paneRc.vertical.v1);
-        }
-    }
 }
 
 bool pipelineDetour(const void* block, bool onlyNew) {
@@ -490,11 +590,6 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     if (!graphics) return native;
     const auto shape = field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape);
     return !(shape == 0 || shape == 67 || shape == 93 || shape == 117 || shape == 18 || shape == 87);
-}
-
-void vertexDetour(void* tessellator, float x, float y, float z) {
-    if (g_paneRc.active && g_enabled.load(std::memory_order_relaxed)) adjustTessellatorVertex(tessellator, x, z);
-    g_vertexOriginal(tessellator, x, y, z);
 }
 
 template <typename Fn>
@@ -552,10 +647,6 @@ void ConnectedGlassModule::installHooks() {
         g_pipelineHook = installHook(bedrocktools::memory::SignatureId::BlockTessellatorPipelineUseNewTessellation,
             reinterpret_cast<void*>(pipelineDetour), &g_pipelineOriginal);
     }
-    if (!g_vertexHook) {
-        g_vertexHook = installHook(bedrocktools::memory::SignatureId::TessellatorVertex,
-            reinterpret_cast<void*>(vertexDetour), &g_vertexOriginal);
-    }
 
     for (size_t i = 0; i < 6; ++i) {
         if (!g_faceHooks[i].handle) {
@@ -578,7 +669,7 @@ void ConnectedGlassModule::installHooks() {
             reinterpret_cast<void*>(bgGetTextureDetour), &g_bgGetTextureOriginal);
     }
 
-    m_hooked = g_getBlock && g_isSolidBlockingBlock && g_textureCopyCtor && g_textureDtor && g_pipelineHook && g_vertexHook;
+    m_hooked = g_getBlock && g_isSolidBlockingBlock && g_textureCopyCtor && g_textureDtor && g_pipelineHook;
     for (const auto& h : g_faceHooks) m_hooked = m_hooked && h.handle;
     m_hooked = m_hooked && g_paneTessHook && g_bgGetTextureHook;
 }

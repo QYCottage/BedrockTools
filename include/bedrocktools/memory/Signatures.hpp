@@ -166,6 +166,7 @@ enum class SignatureId : std::uint16_t {
     RenderChunkCoordinatorOnSubChunkLoaded,
     WebRTCNetworkPeerUpdate,
     NetworkSystemOnNewOutgoingConnection,
+    BlockThinFenceConnectionsCall,
     Count
 };
 

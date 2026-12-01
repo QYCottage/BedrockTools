@@ -168,6 +168,7 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::RenderChunkCoordinatorOnSubChunkLoaded, "", "22RenderChunkCoordinator", 23},
     SignatureDefinition{SignatureId::WebRTCNetworkPeerUpdate, "", "17WebRTCNetworkPeer", 4},
     SignatureDefinition{SignatureId::NetworkSystemOnNewOutgoingConnection, "", "13NetworkSystem", 3},
+    SignatureDefinition{SignatureId::BlockThinFenceConnectionsCall, "? ? ? ? 09 20 08 53 1A 40 10 53 1C 60 18 53 08 00 00 12 ? ? ? 91 ? ? ? 29 ? ? ? 39 ? ? ? 39 ? ? ? 39 ? ? ? 39"},
 }};
 }
 

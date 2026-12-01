@@ -454,10 +454,9 @@ std::uint32_t tint(std::uint32_t packed, const Blend& blend) {
     const auto red = static_cast<float>(packed & 0xFF);
     const auto green = static_cast<float>((packed >> 8) & 0xFF);
     const auto blue = static_cast<float>((packed >> 16) & 0xFF);
-    const auto peak = std::max({red, green, blue});
     const auto keep = 1.0f - blend.amount;
-    const auto channel = [peak, keep](float base, float color) {
-        return static_cast<std::uint32_t>(std::clamp(base * keep + peak * color + 0.5f, 0.0f, 255.0f));
+    const auto channel = [keep](float base, float color) {
+        return static_cast<std::uint32_t>(std::clamp(base * (keep + color) + 0.5f, 0.0f, 255.0f));
     };
     return (packed & 0xFF000000u) | (channel(blue, blend.b) << 16)
         | (channel(green, blend.g) << 8) | channel(red, blend.r);

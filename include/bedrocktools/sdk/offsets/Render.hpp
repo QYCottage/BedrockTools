@@ -92,6 +92,7 @@ inline constexpr std::size_t RenderMeshDataSize = 0x58;
 namespace MeshData {
 inline constexpr std::size_t mPositions = 0x8;
 inline constexpr std::size_t mColors = 0x68;
+inline constexpr std::size_t mTextureUVs = 0x98;
 }
 
 namespace RenderChunkBuilder {
