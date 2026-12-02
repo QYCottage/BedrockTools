@@ -1,7 +1,6 @@
 #include "ModuleRegistry.hpp"
 #include "visual/fullbright.hpp"
 #include "visual/motionblur.hpp"
-#include "visual/fpsunlocker.hpp"
 #include "visual/fogcolor.hpp"
 #include "visual/glintcolor.hpp"
 #include "visual/tnttimer.hpp"
@@ -138,7 +137,6 @@ void registerAllModules() {
     registry.emplace<SkinStealerModule>();
     registry.emplace<AutoGG>();
     registry.emplace<HiveUtilsModule>();
-    registry.emplace<FPSUnlockerModule>();
     registry.emplace<LightOverlayModule>();
     registry.emplace<ShulkerPreviewModule>();
     registry.emplace<ConnectedGlassModule>();
