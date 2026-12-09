@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "bedrocktools",
-  "version": "1.5.15",
+  "version": "1.5.16",
   "minecraft_versions": [
     "1.26.7x.X"
   ],

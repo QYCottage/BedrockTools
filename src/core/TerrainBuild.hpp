@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bedrocktools/sdk/client/ClientInstance.hpp>
+#include <chrono>
 
 namespace bedrocktools::core::terrain {
 
@@ -11,6 +12,7 @@ struct Build {
 
 bool install();
 const Build* current();
-bool invalidateAll(sdk::ClientInstance* client);
+void requestRebuild(std::chrono::milliseconds delay = {});
+void flushRebuild(sdk::ClientInstance* client);
 
 }

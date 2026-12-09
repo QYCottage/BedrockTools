@@ -7,7 +7,6 @@ class ColoredLightsModule : public Module {
 public:
     ColoredLightsModule();
 
-    void onInit() override;
     void onEnable() override;
     void onDisable() override;
     bool onMenuConfigChanged(std::string_view key, std::string_view value) override;

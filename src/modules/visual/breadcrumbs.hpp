@@ -24,16 +24,4 @@ public:
     int tickCounter = 0;
 
     void clearTrail();
-
-private:
-    bool m_patched;
-    void* m_patchTarget;
-
-    void* m_tessBeginAddr;
-    void* m_tessColorAddr;
-    void* m_tessVertexAddr;
-    void* m_renderMeshAddr;
-    void* m_renderMesh2Addr;
-
-    void applyPatch();
 };

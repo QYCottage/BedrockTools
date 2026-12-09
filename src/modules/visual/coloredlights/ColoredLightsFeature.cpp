@@ -12,6 +12,7 @@
 #include <cmath>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -24,7 +25,6 @@ using sdk::BlockPos;
 using sdk::BlockSource;
 using sdk::Vec3;
 using memory::SignatureId;
-using Clock = std::chrono::steady_clock;
 
 enum class LightColor : std::uint8_t { Redstone, Soul, Sea, Warm, Purple, Green, Pale, Count };
 constexpr auto colorCount = static_cast<std::size_t>(LightColor::Count);
@@ -42,6 +42,13 @@ struct Lighting {
     float radiusScale;
     bool throughWalls;
     std::array<Vec3, colorCount> colors;
+
+    bool operator==(const Lighting& other) const {
+        return strength == other.strength && radiusScale == other.radiusScale && throughWalls == other.throughWalls
+            && std::equal(colors.begin(), colors.end(), other.colors.begin(), [](Vec3 left, Vec3 right) {
+                return left.x == right.x && left.y == right.y && left.z == right.z;
+            });
+    }
 };
 
 struct Emitter {
@@ -58,10 +65,10 @@ struct LightSource {
 };
 
 struct Blend {
-    float r = 0;
-    float g = 0;
-    float b = 0;
-    float amount = 0;
+    float r;
+    float g;
+    float b;
+    float amount;
 };
 
 struct LightSample {
@@ -120,19 +127,22 @@ using BlockChangedFn = void (*)(sdk::RenderChunkCoordinator*, BlockSource*, cons
                                const Block*, const Block*, int, const void*, std::uint8_t, void*);
 using SubChunkLoadedFn = void (*)(sdk::RenderChunkCoordinator*, void*, const sdk::LevelChunk*, std::int16_t, bool);
 using SetDirtyFn = void (*)(sdk::RenderChunkCoordinator*, const BlockPos*, const BlockPos*, bool, bool, bool);
-using IsSolidFn = bool (*)(BlockSource*, const BlockPos*);
+using IsSolidAtFn = bool (*)(BlockSource*, const BlockPos*);
+using IsSolidBlockFn = bool (*)(const Block*);
+using GetChunkFn = sdk::LevelChunk* (*)(BlockSource*, const sdk::ChunkPos&);
 
 OffsetFn originalOffset = nullptr;
 BlockChangedFn originalBlockChanged = nullptr;
 SubChunkLoadedFn originalSubChunkLoaded = nullptr;
 SetDirtyFn setDirty = nullptr;
-IsSolidFn isSolid = nullptr;
+IsSolidAtFn isSolidAt = nullptr;
+IsSolidBlockFn isSolidBlock = nullptr;
+GetChunkFn getChunk = nullptr;
 hooks::Handle offsetHook = nullptr;
 hooks::Handle blockChangeHook = nullptr;
 hooks::Handle subChunkLoadHook = nullptr;
 std::atomic_bool active{false};
 std::shared_ptr<const Lighting> settings;
-std::atomic<Clock::duration::rep> rebuildAfter{0};
 
 std::uint32_t parseColor(std::string_view text, std::uint32_t fallback) {
     if (text.starts_with('#')) text.remove_prefix(1);
@@ -192,11 +202,36 @@ std::size_t gridIndex(int x, int y, int z) {
     return (y * gridSide + z) * gridSide + x;
 }
 
-float wallTransmission(BlockSource* source, BlockPos target, BlockPos light) {
+class WallOcclusion {
+public:
+    WallOcclusion(BlockSource* region, BlockPos origin) : region(region), origin(origin) {}
+
+    bool solidAt(BlockPos position) {
+        constexpr unsigned bias = 24;
+        const auto x = static_cast<unsigned>(position.x - origin.x) + bias;
+        const auto y = static_cast<unsigned>(position.y - origin.y) + bias;
+        const auto z = static_cast<unsigned>(position.z - origin.z) + bias;
+        if ((x | y | z) >= 64) return isSolidAt(region, &position);
+
+        const std::uint32_t key = ((x << 12) | (y << 6) | z) + 1;
+        auto& slot = samples[(key * 2654435761u) >> 20];
+        if ((slot >> 1) != key) {
+            slot = (key << 1) | static_cast<std::uint32_t>(isSolidAt(region, &position));
+        }
+        return (slot & 1u) != 0;
+    }
+
+private:
+    BlockSource* region;
+    BlockPos origin;
+    std::array<std::uint32_t, 4096> samples{};
+};
+
+float wallTransmission(WallOcclusion& walls, BlockPos target, BlockPos light) {
     const Vec3 end{light.x + 0.5f, light.y + 0.5f, light.z + 0.5f};
     Vec3 delta{end.x - target.x, end.y - target.y, end.z - target.z};
     const float distance = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-    if (distance <= 1.0f || !isSolid) return 1.0f;
+    if (distance <= 1.0f) return 1.0f;
     const int steps = static_cast<int>(std::ceil(distance * 1.25f));
     delta = {delta.x / steps, delta.y / steps, delta.z / steps};
     BlockPos previous = target;
@@ -210,7 +245,7 @@ float wallTransmission(BlockSource* source, BlockPos target, BlockPos light) {
         if ((position.x == previous.x && position.y == previous.y && position.z == previous.z)
             || (position.x == light.x && position.y == light.y && position.z == light.z)) continue;
         previous = position;
-        if (isSolid(source, &position)) {
+        if (walls.solidAt(position)) {
             transmission *= 0.3f;
             if (transmission <= 0.1f) return 0.1f;
         }
@@ -247,9 +282,9 @@ public:
                     if (distance >= reach) continue;
                     const auto index = gridIndex(x, y, z);
                     const float remaining = source.emitter.emission - distance * inverseScale;
-                    lit = true;
+                    if (!samples) samples.emplace();
                     if (settings.throughWalls) {
-                        samples[index].add(color, remaining, source.emitter.emission, 1.0f);
+                        (*samples)[index].add(color, remaining, source.emitter.emission, 1.0f);
                         continue;
                     }
                     if (wallSamples.empty()) wallSamples.resize(gridSize);
@@ -265,9 +300,10 @@ public:
     }
 
     bool finish() {
-        if (!lit) return false;
+        if (!samples) return false;
 
         if (!wallSamples.empty()) {
+            WallOcclusion walls(region, origin);
             for (int y = 0; y < gridSide; ++y) {
                 for (int z = 0; z < gridSide; ++z) {
                     for (int x = 0; x < gridSide; ++x) {
@@ -277,16 +313,16 @@ public:
                         for (std::size_t sample = 0; sample < wall.count; ++sample) {
                             const auto& light = wall.lights[sample];
                             const auto color = settings.colors[static_cast<std::size_t>(light.emitter.color)];
-                            samples[index].add(color, light.remaining, light.emitter.emission,
-                                               wallTransmission(region, target, light.position));
+                            (*samples)[index].add(color, light.remaining, light.emitter.emission,
+                                               wallTransmission(walls, target, light.position));
                         }
                     }
                 }
             }
         }
 
-        for (std::size_t index = 0; index < samples.size(); ++index) {
-            blends[index] = samples[index].blend(settings.strength);
+        for (std::size_t index = 0; index < blends.size(); ++index) {
+            blends[index] = (*samples)[index].blend(settings.strength);
         }
         return true;
     }
@@ -322,9 +358,8 @@ private:
     BlockSource* region;
     BlockPos origin;
     const Lighting& settings;
-    bool lit = false;
-    std::array<LightSample, gridSize> samples{};
-    std::array<Blend, gridSize> blends{};
+    std::optional<std::array<LightSample, gridSize>> samples;
+    std::array<Blend, gridSize> blends;
     std::vector<WallSamples> wallSamples;
 };
 
@@ -434,7 +469,7 @@ void gather(BlockSource& region, BlockPos origin, int reach, LightField& field) 
             const int horizontalGap = separation(baseX, origin.x, origin.x + sectionSize)
                                     + separation(baseZ, origin.z, origin.z + sectionSize);
             if (horizontalGap >= reach) continue;
-            auto* chunk = region.chunk({x, z});
+            const auto* chunk = getChunk(&region, {x, z});
             if (!chunk) continue;
             const int chunkMinY = chunk->min().y >> 4;
             for (int y = firstY; y <= lastY; ++y) {
@@ -493,9 +528,24 @@ void finishMesh(sdk::Tessellator* tessellator, float x, float y, float z) {
 }
 
 void invalidate(sdk::RenderChunkCoordinator* coordinator, BlockPos min, BlockPos max, int reach) {
-    const BlockPos first = min + BlockPos{-reach, -reach, -reach};
-    const BlockPos last = max + BlockPos{reach, reach, reach};
-    setDirty(coordinator, &first, &last, true, false, false);
+    const BlockPos end = max + BlockPos{1, 1, 1};
+    const int radius = reach - 1;
+    const auto separation = [](int sectionOrigin, int first, int last) {
+        return std::max({first - (sectionOrigin + sectionSize), sectionOrigin - last, 0});
+    };
+    for (int z = (min.z - radius - 1) >> 4; z <= (end.z + radius) >> 4; ++z) {
+        const int worldZ = z * sectionSize;
+        const int remainingZ = radius - separation(worldZ, min.z, end.z);
+        for (int y = (min.y - remainingZ - 1) >> 4; y <= (end.y + remainingZ) >> 4; ++y) {
+            const int worldY = y * sectionSize;
+            const int remainingX = remainingZ - separation(worldY, min.y, end.y);
+            const int firstX = (min.x - remainingX - 1) >> 4;
+            const int lastX = (end.x + remainingX) >> 4;
+            const BlockPos first{firstX * sectionSize, worldY, worldZ};
+            const BlockPos last{lastX * sectionSize, worldY, worldZ};
+            setDirty(coordinator, &first, &last, true, false, false);
+        }
+    }
 }
 
 void blockChanged(sdk::RenderChunkCoordinator* coordinator, BlockSource* source, const BlockPos* pos,
@@ -509,9 +559,11 @@ void blockChanged(sdk::RenderChunkCoordinator* coordinator, BlockSource* source,
     const auto current = getEmitter(block);
     const auto previous = getEmitter(oldBlock);
     const bool changedEmitter = current != previous && (current.emission || previous.emission);
-    if (!changedEmitter && lighting->throughWalls) return;
+    const bool changedWall = !lighting->throughWalls && (!isSolidBlock || !block || !oldBlock
+        || isSolidBlock(block) != isSolidBlock(oldBlock));
+    if (!changedEmitter && !changedWall) return;
 
-    const int emission = lighting->throughWalls ? std::max(current.emission, previous.emission) : 15;
+    const int emission = changedWall ? 15 : std::max(current.emission, previous.emission);
     const int reach = static_cast<int>(std::ceil(emission * lighting->radiusScale));
     invalidate(coordinator, *pos, *pos, reach);
 }
@@ -545,17 +597,15 @@ bool installHook(SignatureId id, Function detour, Function& original, hooks::Han
     return handle != nullptr;
 }
 
-void scheduleRebuild(std::chrono::milliseconds delay) {
-    rebuildAfter.store((Clock::now() + delay).time_since_epoch().count(), std::memory_order_release);
-}
-
 }
 
 bool install(const Settings& input) {
     if (!core::terrain::install()) return false;
     setDirty = reinterpret_cast<SetDirtyFn>(memory::resolve(SignatureId::RenderChunkCoordinatorSetDirty));
-    isSolid = reinterpret_cast<IsSolidFn>(memory::resolve(SignatureId::BlockSourceIsSolidBlockingBlock));
-    if (!setDirty || !isSolid
+    isSolidAt = reinterpret_cast<IsSolidAtFn>(memory::resolve(SignatureId::BlockSourceIsSolidBlockingBlock));
+    isSolidBlock = reinterpret_cast<IsSolidBlockFn>(memory::resolve(SignatureId::BlockIsSolidBlocking));
+    getChunk = reinterpret_cast<GetChunkFn>(memory::resolve(SignatureId::BlockSourceGetChunk));
+    if (!setDirty || !isSolidAt || !getChunk
         || !installHook(SignatureId::TessellatorSetPostTransformOffset, finishMesh, originalOffset, offsetHook)
         || !installHook(SignatureId::RenderChunkCoordinatorOnBlockChanged, blockChanged, originalBlockChanged, blockChangeHook)
         || !installHook(SignatureId::RenderChunkCoordinatorOnSubChunkLoaded, subChunkLoaded, originalSubChunkLoaded, subChunkLoadHook)) return false;
@@ -565,7 +615,7 @@ bool install(const Settings& input) {
 }
 
 void setActive(bool enable) {
-    if (active.exchange(enable, std::memory_order_acq_rel) != enable) scheduleRebuild(std::chrono::milliseconds{0});
+    if (active.exchange(enable, std::memory_order_acq_rel) != enable) core::terrain::requestRebuild();
 }
 
 void updateSettings(const Settings& input) {
@@ -582,16 +632,11 @@ void updateSettings(const Settings& input) {
     const auto cool = next->colors[static_cast<std::size_t>(LightColor::Sea)];
     next->colors[static_cast<std::size_t>(LightColor::Pale)] =
         {0.76f + cool.x * 0.24f, 0.76f + cool.y * 0.24f, 0.76f + cool.z * 0.24f};
+    const auto current = std::atomic_load_explicit(&settings, std::memory_order_acquire);
+    if (current && *next == *current) return;
     std::shared_ptr<const Lighting> updated = std::move(next);
     std::atomic_store_explicit(&settings, std::move(updated), std::memory_order_release);
-    if (active.load(std::memory_order_acquire)) scheduleRebuild(std::chrono::milliseconds{160});
-}
-
-void onClientInstanceUpdate(sdk::ClientInstance* clientInstance) {
-    auto deadline = rebuildAfter.load(std::memory_order_acquire);
-    if (!deadline || deadline > Clock::now().time_since_epoch().count()) return;
-    if (!core::terrain::invalidateAll(clientInstance)) return;
-    rebuildAfter.compare_exchange_strong(deadline, 0, std::memory_order_acq_rel);
+    if (active.load(std::memory_order_acquire)) core::terrain::requestRebuild(std::chrono::milliseconds{80});
 }
 
 }

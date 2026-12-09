@@ -237,6 +237,7 @@ enum class SignatureId : std::uint16_t {
     BlockVariantItemAnimationFrame,
     StateVariantItemAnimationFrame,
     LevelGetRuntimeActorList,
+    BlockIsSolidBlocking,
     Count
 };
 

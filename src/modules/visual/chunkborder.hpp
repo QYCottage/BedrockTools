@@ -20,14 +20,4 @@ public:
     uint32_t cornerColor;
     uint32_t midColor;
     uint32_t adjColor;
-
-private:
-    bool m_patched;
-    void* m_patchTarget;
-
-    void* m_tessBeginAddr;
-    void* m_tessColorAddr;
-    void* m_tessVertexAddr;
-
-    void applyPatch();
 };

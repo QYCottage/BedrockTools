@@ -2,6 +2,7 @@
 
 #include "memory/Hooks.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -9,12 +10,14 @@ namespace bedrocktools::core::terrain {
 namespace {
 
 using BuildFn = void (*)(sdk::RenderChunkBuilder*, const sdk::RenderChunkGeometry*, bool, int, bool, const void*);
+using Clock = std::chrono::steady_clock;
 using SetAllDirtyFn = void (*)(sdk::RenderChunkCoordinator*, bool, bool);
 
 hooks::Handle buildHook = nullptr;
 BuildFn buildOriginal = nullptr;
 SetAllDirtyFn setAllDirty = nullptr;
 std::mutex installMutex;
+std::atomic<Clock::duration::rep> rebuildAt{0};
 thread_local const Build* activeBuild = nullptr;
 
 class ScopedBuild {
@@ -48,11 +51,22 @@ bool install() {
 
 const Build* current() { return activeBuild; }
 
-bool invalidateAll(sdk::ClientInstance* client) {
+void requestRebuild(std::chrono::milliseconds delay) {
+    const auto requested = (Clock::now() + delay).time_since_epoch().count();
+    auto pending = rebuildAt.load(std::memory_order_relaxed);
+    while ((!pending || requested < pending) &&
+           !rebuildAt.compare_exchange_weak(pending, requested, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void flushRebuild(sdk::ClientInstance* client) {
+    auto pending = rebuildAt.load(std::memory_order_acquire);
+    if (!pending || pending > Clock::now().time_since_epoch().count()) return;
+
     auto* renderer = client ? client->levelRenderer() : nullptr;
-    return renderer && setAllDirty && renderer->forEachChunkCoordinator([](auto& coordinator) {
-        setAllDirty(&coordinator, true, false);
-    });
+    if (!renderer || !setAllDirty || !rebuildAt.compare_exchange_strong(pending, 0, std::memory_order_acq_rel)) return;
+    if (!renderer->forEachChunkCoordinator([](auto& coordinator) { setAllDirty(&coordinator, true, false); })) {
+        requestRebuild();
+    }
 }
 
 }

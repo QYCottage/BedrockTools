@@ -2,8 +2,6 @@
 
 #include <string>
 
-namespace bedrocktools::sdk { class ClientInstance; }
-
 namespace bedrocktools::feature::coloredlights {
 
 struct Settings {
@@ -22,6 +20,5 @@ struct Settings {
 bool install(const Settings& settings);
 void setActive(bool active);
 void updateSettings(const Settings& settings);
-void onClientInstanceUpdate(sdk::ClientInstance* clientInstance);
 
 }

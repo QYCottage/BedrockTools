@@ -1,6 +1,6 @@
 #include "lightoverlay.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
-#include "core/memory/Hooks.hpp"
+#include "core/WorldRenderPass.hpp"
 #include "core/RenderState.hpp"
 #include "core/GameHooks.hpp"
 #include <bedrocktools/sdk/client/ClientInstance.hpp>
@@ -13,7 +13,6 @@
 #include <cmath>
 #include <new>
 #include <string>
-#include <cstring>
 #include <vector>
 
 using bedrocktools::sdk::BlockPos;
@@ -45,26 +44,53 @@ static Tessellator_vertex_t               s_tessVertex = nullptr;
 static MeshHelpers_renderMeshImmediately_t s_renderMesh = nullptr;
 
 
-static void (*_renderLevel_orig)(void* _this, void* screenContext, void* a3);
 
 using GetPlayerFn = Player* (*)(ClientInstance*);
 static GetPlayerFn s_getPlayer = nullptr;
 static std::atomic_bool s_resetOverlay{true};
 
-static void drawDigit(void* tessellator, int digit, bedrocktools::sdk::Vec3 center, bedrocktools::sdk::Vec3 right, bedrocktools::sdk::Vec3 up, float scale) {
-    auto emitLine = [&](float x1, float y1, float x2, float y2) {
-        bedrocktools::sdk::Vec3 p1 = {center.x + (right.x * x1 * scale) + (up.x * y1 * scale),
-                   center.y + (right.y * x1 * scale) + (up.y * y1 * scale),
-                   center.z + (right.z * x1 * scale) + (up.z * y1 * scale)};
-        bedrocktools::sdk::Vec3 p2 = {center.x + (right.x * x2 * scale) + (up.x * y2 * scale),
-                   center.y + (right.y * x2 * scale) + (up.y * y2 * scale),
-                   center.z + (right.z * x2 * scale) + (up.z * y2 * scale)};
-        s_tessVertex(tessellator, p1.x, p1.y, p1.z);
-        s_tessVertex(tessellator, p2.x, p2.y, p2.z);
-    };
+namespace {
 
-    float hw = 0.3f;
-    float hh = 0.4f;
+using OverlayClock = std::chrono::steady_clock;
+
+struct FaceLayout {
+    BlockPos offset;
+    Vec3 center;
+    Vec3 right;
+    Vec3 up;
+};
+
+constexpr std::array<FaceLayout, 6> faceLayouts{{
+    {{0, 1, 0}, {0.5f, 1.05f, 0.5f}, {1, 0, 0}, {0, 0, -1}},
+    {{0, -1, 0}, {0.5f, -0.05f, 0.5f}, {1, 0, 0}, {0, 0, 1}},
+    {{1, 0, 0}, {1.05f, 0.5f, 0.5f}, {0, 0, -1}, {0, 1, 0}},
+    {{-1, 0, 0}, {-0.05f, 0.5f, 0.5f}, {0, 0, 1}, {0, 1, 0}},
+    {{0, 0, 1}, {0.5f, 0.5f, 1.05f}, {1, 0, 0}, {0, 1, 0}},
+    {{0, 0, -1}, {0.5f, 0.5f, -0.05f}, {-1, 0, 0}, {0, 1, 0}}
+}};
+
+struct FaceNumber {
+    std::array<Vec3, 20> vertices{};
+    std::size_t count = 0;
+};
+
+constexpr void addDigit(FaceNumber& number, const FaceLayout& layout, int digit, float offset) {
+    constexpr float scale = 0.4f;
+    constexpr float hw = 0.3f;
+    constexpr float hh = 0.4f;
+    const auto emitVertex = [&](float x, float y) {
+        const float right = (x + offset) * scale;
+        const float up = y * scale;
+        number.vertices[number.count++] = {
+            layout.center.x + layout.right.x * right + layout.up.x * up,
+            layout.center.y + layout.right.y * right + layout.up.y * up,
+            layout.center.z + layout.right.z * right + layout.up.z * up
+        };
+    };
+    const auto emitLine = [&](float x1, float y1, float x2, float y2) {
+        emitVertex(x1, y1);
+        emitVertex(x2, y2);
+    };
 
     switch (digit) {
         case 0:
@@ -132,41 +158,21 @@ static void drawDigit(void* tessellator, int digit, bedrocktools::sdk::Vec3 cent
     }
 }
 
-static void drawNumber(void* tessellator, int number, bedrocktools::sdk::Vec3 center, bedrocktools::sdk::Vec3 right, bedrocktools::sdk::Vec3 up, float scale) {
-    if (number < 0) number = 0;
-    if (number > 99) number = 99;
-
-    if (number < 10) {
-        drawDigit(tessellator, number, center, right, up, scale);
-    } else {
-        int tens = number / 10;
-        int ones = number % 10;
-        bedrocktools::sdk::Vec3 offsetLeft = {center.x - right.x * 0.45f * scale, center.y - right.y * 0.45f * scale, center.z - right.z * 0.45f * scale};
-        bedrocktools::sdk::Vec3 offsetRight = {center.x + right.x * 0.45f * scale, center.y + right.y * 0.45f * scale, center.z + right.z * 0.45f * scale};
-        drawDigit(tessellator, tens, offsetLeft, right, up, scale);
-        drawDigit(tessellator, ones, offsetRight, right, up, scale);
+constexpr auto faceNumbers = [] {
+    std::array<std::array<FaceNumber, 16>, faceLayouts.size()> numbers{};
+    for (std::size_t side = 0; side < faceLayouts.size(); ++side) {
+        for (int light = 0; light < 16; ++light) {
+            auto& number = numbers[side][light];
+            if (light < 10) {
+                addDigit(number, faceLayouts[side], light, 0.0f);
+            } else {
+                addDigit(number, faceLayouts[side], light / 10, -0.45f);
+                addDigit(number, faceLayouts[side], light % 10, 0.45f);
+            }
+        }
     }
-}
-
-namespace {
-
-using OverlayClock = std::chrono::steady_clock;
-
-struct FaceLayout {
-    BlockPos offset;
-    Vec3 center;
-    Vec3 right;
-    Vec3 up;
-};
-
-constexpr std::array<FaceLayout, 6> faceLayouts{{
-    {{0, 1, 0}, {0.5f, 1.05f, 0.5f}, {1, 0, 0}, {0, 0, -1}},
-    {{0, -1, 0}, {0.5f, -0.05f, 0.5f}, {1, 0, 0}, {0, 0, 1}},
-    {{1, 0, 0}, {1.05f, 0.5f, 0.5f}, {0, 0, -1}, {0, 1, 0}},
-    {{-1, 0, 0}, {-0.05f, 0.5f, 0.5f}, {0, 0, 1}, {0, 1, 0}},
-    {{0, 0, 1}, {0.5f, 0.5f, 1.05f}, {1, 0, 0}, {0, 1, 0}},
-    {{0, 0, -1}, {0.5f, 0.5f, -0.05f}, {-1, 0, 0}, {0, 1, 0}}
-}};
+    return numbers;
+}();
 
 struct OverlayFace {
     BlockPos position;
@@ -224,7 +230,9 @@ public:
         refresh = now + std::chrono::milliseconds{240};
     }
 
-    const std::vector<OverlayFace>& faces() const { return visible; }
+    const std::vector<OverlayFace>& faces() const {
+        return visible.empty() && scanning ? inProgress : visible;
+    }
 
 private:
     void begin(BlockPos center) {
@@ -348,10 +356,12 @@ void renderOverlay(void* levelRenderer, void* screenContext) {
                         (color & 255) / 255.0f, (color >> 24) / 255.0f);
         }
 
-        const auto& layout = faceLayouts[face.side];
-        const Vec3 center{block.x + layout.center.x - camera.x, block.y + layout.center.y - camera.y,
-                          block.z + layout.center.z - camera.z};
-        drawNumber(tessellator, face.light, center, layout.right, layout.up, 0.4f);
+        const auto& number = faceNumbers[face.side][face.light];
+        const Vec3 base{block.x - camera.x, block.y - camera.y, block.z - camera.z};
+        for (std::size_t index = 0; index < number.count; ++index) {
+            const auto& vertex = number.vertices[index];
+            s_tessVertex(tessellator, base.x + vertex.x, base.y + vertex.y, base.z + vertex.z);
+        }
     }
     alignas(8) std::array<char, OverlayMesh::RenderMeshDataSize> pad{};
     s_renderMesh(screenContext, tessellator, material, pad.data());
@@ -359,7 +369,7 @@ void renderOverlay(void* levelRenderer, void* screenContext) {
 
 }
 
-static void _renderLevel_hook(void* levelRenderer, void* screenContext, void* extra) {
+static void renderWorldOverlay(void* levelRenderer, void* screenContext) {
     if (g_lightOverlayMod && g_lightOverlayMod->enabled) {
         try {
             renderOverlay(levelRenderer, screenContext);
@@ -367,20 +377,12 @@ static void _renderLevel_hook(void* levelRenderer, void* screenContext, void* ex
             s_resetOverlay.store(true, std::memory_order_release);
         }
     }
-    _renderLevel_orig(levelRenderer, screenContext, extra);
 }
 
 LightOverlayModule::LightOverlayModule()
     : Module("Light Overlay", "Displays the light level of blocks on their faces.") {
 
     showInMenu = true;
-    m_patched = false;
-    m_patchTarget = nullptr;
-    m_tessBeginAddr = nullptr;
-    m_tessColorAddr = nullptr;
-    m_tessVertexAddr = nullptr;
-    m_renderMeshAddr = nullptr;
-    m_renderMesh2Addr = nullptr;
     g_lightOverlayMod = this;
 }
 
@@ -389,23 +391,17 @@ LightOverlayModule::~LightOverlayModule() {
 }
 
 void LightOverlayModule::onInit() {
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderLevel);
-    if (addr != 0) {
-        m_patchTarget = (void*)addr;
-    }
-
     uintptr_t tb = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorBegin);
-    if (tb) { m_tessBeginAddr = (void*)tb; s_tessBegin = (Tessellator_begin_t)tb; }
+    if (tb) s_tessBegin = (Tessellator_begin_t)tb;
 
     uintptr_t tc = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorColor);
-    if (tc) { m_tessColorAddr = (void*)tc; s_tessColor = (Tessellator_color_t)tc; }
+    if (tc) s_tessColor = (Tessellator_color_t)tc;
 
     uintptr_t tv = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorVertex);
-    if (tv) { m_tessVertexAddr = (void*)tv; s_tessVertex = (Tessellator_vertex_t)tv; }
+    if (tv) s_tessVertex = (Tessellator_vertex_t)tv;
 
     uintptr_t rm = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MeshHelpersRenderMeshImmediately2);
     if (rm) {
-        m_renderMesh2Addr = (void*)rm;
         s_renderMesh = (MeshHelpers_renderMeshImmediately_t)rm;
     }
 
@@ -422,17 +418,9 @@ void LightOverlayModule::onInit() {
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetLocalPlayer));
 }
 
-void LightOverlayModule::applyPatch() {
-    if (m_patched) return;
-    if (!m_patchTarget) {
-        return;
-    }
-    m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig) != nullptr;
-}
-
 void LightOverlayModule::onEnable() {
     s_resetOverlay.store(true, std::memory_order_release);
-    applyPatch();
+    bedrocktools::core::worldrender::subscribe(bedrocktools::core::worldrender::Phase::Before, renderWorldOverlay);
 }
 
 void LightOverlayModule::onDisable() {

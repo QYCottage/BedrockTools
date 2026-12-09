@@ -26,15 +26,5 @@ public:
     
     uint32_t hitboxColor = 0xFFFFFFFF;   
     uint32_t eyeLineColor = 0xFFFF0000;  
-    uint32_t lookLineColor = 0xFF0000FF; 
-
-private:
-    bool m_patched;
-    void* m_patchTarget;
-
-    void* m_tessBeginAddr;
-    void* m_tessColorAddr;
-    void* m_tessVertexAddr;
-
-    void applyPatch();
+    uint32_t lookLineColor = 0xFF0000FF;
 };

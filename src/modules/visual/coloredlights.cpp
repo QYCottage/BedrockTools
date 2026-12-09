@@ -1,7 +1,5 @@
 #include "coloredlights.hpp"
 
-#include <bedrocktools/events/EventBus.hpp>
-
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -26,13 +24,6 @@ bool parseBool(std::string_view value, bool fallback) {
 ColoredLightsModule::ColoredLightsModule()
     : Module("Colored Lights", "Colored block lighting without Vibrant Visuals.") {
     hideInHudEditor = true;
-}
-
-void ColoredLightsModule::onInit() {
-    bedrocktools::events::bus().subscribe<bedrocktools::events::ClientInstanceUpdateEvent>(
-        [](auto& event) {
-            bedrocktools::feature::coloredlights::onClientInstanceUpdate(event.clientInstance);
-        });
 }
 
 void ColoredLightsModule::onEnable() {

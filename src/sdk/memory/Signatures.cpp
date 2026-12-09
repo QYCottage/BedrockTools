@@ -241,6 +241,7 @@ constexpr std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::BlockVariantItemAnimationFrame, "? ? ? B4 ? ? ? A9 FD 03 00 91 ? ? ? F9 E1 03 03 AA ? ? ? F9 00 01 3F D6 ? ? ? 12"},
     SignatureDefinition{SignatureId::StateVariantItemAnimationFrame, "? ? ? B4 ? ? ? A9 ? ? ? F9 ? ? ? A9 FD 03 00 91 E0 03 01 AA F3 03 01 AA F4 03 03 AA"},
     SignatureDefinition{SignatureId::LevelGetRuntimeActorList, "? ? ? F9 ? ? ? ? ? ? ? F9 ? ? ? B4 ? ? ? 39 ? ? ? 36 ? ? ? F9 C0 03 5F D6 ? ? ? ? ? ? ? 52 ? ? ? F9 ? ? ? 72 ? ? ? B9 ? ? ? F9"},
+    SignatureDefinition{SignatureId::BlockIsSolidBlocking, "00 34 40 F9 ? ? ? 17 FD 7B BE A9 ? ? ? F9 FD 03 00 91 F3 03 00 AA ? ? ? 94 ? ? ? 36 E0 03 13 AA ? ? ? 94 ? ? ? 37 60 36 40 F9 08 00 40 F9 08 8D 40 F9 00 01 3F D6"},
 }};
 
 constexpr std::size_t instructionSize = sizeof(std::uint32_t);

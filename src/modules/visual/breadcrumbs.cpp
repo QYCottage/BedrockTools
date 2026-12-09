@@ -1,6 +1,6 @@
 #include "breadcrumbs.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
-#include "core/memory/Hooks.hpp"
+#include "core/WorldRenderPass.hpp"
 #include "core/RenderState.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/events/EventBus.hpp>
@@ -26,7 +26,6 @@ static Tessellator_vertex_t               s_tessVertex = nullptr;
 static MeshHelpers_renderMeshImmediately_t s_renderMesh = nullptr;
 
 
-static void (*_renderLevel_orig)(void* _this, void* screenContext, void* a3);
 
 struct AABB {
     bedrocktools::sdk::Vec3 min;
@@ -94,11 +93,7 @@ static void s_breadcrumbsTickCallback(void* _this) {
     }
 }
 
-static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
-    if (_renderLevel_orig) {
-        _renderLevel_orig(_this, screenContext, a3);
-    }
-
+static void renderWorldOverlay(void* _this, void* screenContext) {
     if (!g_breadcrumbsMod || !g_breadcrumbsMod->enabled) return;
     if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) return;
     if (!screenContext || (uintptr_t)screenContext < 0x1000) return;
@@ -235,13 +230,6 @@ BreadcrumbsModule::BreadcrumbsModule()
     
     showInMenu = true;
 
-    m_patched = false;
-    m_patchTarget = nullptr;
-    m_tessBeginAddr = nullptr;
-    m_tessColorAddr = nullptr;
-    m_tessVertexAddr = nullptr;
-    m_renderMeshAddr = nullptr;
-    m_renderMesh2Addr = nullptr;
     g_breadcrumbsMod = this;
 }
 
@@ -250,36 +238,25 @@ BreadcrumbsModule::~BreadcrumbsModule() {
 }
 
 void BreadcrumbsModule::onInit() {
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderLevel);
-    if (addr != 0) {
-        m_patchTarget = (void*)addr;
-    }
-
     uintptr_t tb = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorBegin);
-    if (tb) { m_tessBeginAddr = (void*)tb; s_tessBegin = (Tessellator_begin_t)tb; }
+    if (tb) s_tessBegin = (Tessellator_begin_t)tb;
 
     uintptr_t tc = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorColor);
-    if (tc) { m_tessColorAddr = (void*)tc; s_tessColor = (Tessellator_color_t)tc; }
+    if (tc) s_tessColor = (Tessellator_color_t)tc;
 
     uintptr_t tv = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorVertex);
-    if (tv) { m_tessVertexAddr = (void*)tv; s_tessVertex = (Tessellator_vertex_t)tv; }
+    if (tv) s_tessVertex = (Tessellator_vertex_t)tv;
 
     uintptr_t rm = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MeshHelpersRenderMeshImmediately2);
     if (rm) {
-        m_renderMesh2Addr = (void*)rm;
         s_renderMesh = (MeshHelpers_renderMeshImmediately_t)rm;
     }
 
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_breadcrumbsTickCallback(event.player); });
 }
 
-void BreadcrumbsModule::applyPatch() {
-    if (m_patched || !m_patchTarget) return;
-    m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig) != nullptr;
-}
-
 void BreadcrumbsModule::onEnable() {
-    applyPatch();
+    bedrocktools::core::worldrender::subscribe(bedrocktools::core::worldrender::Phase::After, renderWorldOverlay);
 }
 
 void BreadcrumbsModule::onDisable() {

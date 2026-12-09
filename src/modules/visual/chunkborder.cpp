@@ -1,15 +1,13 @@
 #include "chunkborder.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
-#include "core/memory/Hooks.hpp"
+#include "core/WorldRenderPass.hpp"
 #include "core/RenderState.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <algorithm>
 #include <cmath>
 #include <string>
-#include <cstring>
-#include <vector>
-#include <utility>
 
 typedef void (*Tessellator_begin_t)(void* tessellator, void* debugCallback, int primitiveMode, int vertexCount, int noIndices);
 typedef void (*Tessellator_color_t)(void* tessellator, float r, float g, float b, float a);
@@ -24,7 +22,6 @@ static Tessellator_vertex_t               s_tessVertex = nullptr;
 static MeshHelpers_renderMeshImmediately_t s_renderMesh = nullptr;
 
 
-static void (*_renderLevel_orig)(void* _this, void* screenContext, void* a3);
 
 static bedrocktools::sdk::Vec3 g_playerPos = {0.f, 0.f, 0.f};
 
@@ -36,11 +33,7 @@ static void s_chunkBorderTickCallback(void* _this) {
     }
 }
 
-static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
-    if (_renderLevel_orig) {
-        _renderLevel_orig(_this, screenContext, a3);
-    }
-
+static void renderWorldOverlay(void* _this, void* screenContext) {
     if (!g_chunkBorderMod || !g_chunkBorderMod->enabled) return;
     if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) return;
     if (!screenContext || (uintptr_t)screenContext < 0x1000) return;
@@ -62,87 +55,69 @@ static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
     bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
     if (!shaderColor) return;
 
-    auto drawBatchedLines = [&](const std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>>& lines, uint32_t color) {
-        if (lines.empty()) return;
-        float r = ((color >> 16) & 0xFF) / 255.0f;
-        float g = ((color >>  8) & 0xFF) / 255.0f;
-        float b = ((color      ) & 0xFF) / 255.0f;
-        float a = ((color >> 24) & 0xFF) / 255.0f;
+    constexpr float bottom = -64.0f;
+    constexpr float top = 320.0f;
+    constexpr int chunkSize = 16;
+    const float x = std::floor(g_playerPos.x / chunkSize) * chunkSize - camX;
+    const float z = std::floor(g_playerPos.z / chunkSize) * chunkSize - camZ;
+    const float configuredSpacing = g_chunkBorderMod->vertLineSpacing;
+    const float verticalSpacing = std::isfinite(configuredSpacing) && configuredSpacing > 0.0f
+        ? std::max(configuredSpacing, 0.125f) : 0.0f;
+    const int horizontalSpacing = g_chunkBorderMod->horizLineSpacing;
 
-        s_tessBegin(tessellator, nullptr, 4, static_cast<int>(lines.size() * 2), 0);
-        s_tessColor(tessellator, r, g, b, a);
-        
-        for (const auto& line : lines) {
-            bedrocktools::sdk::Vec3 p1 = line.first;
-            bedrocktools::sdk::Vec3 p2 = line.second;
-            p1.x -= camX; p1.y -= camY; p1.z -= camZ;
-            p2.x -= camX; p2.y -= camY; p2.z -= camZ;
-            s_tessVertex(tessellator, p1.x, p1.y, p1.z);
-            s_tessVertex(tessellator, p2.x, p2.y, p2.z);
-        }
-        
-        alignas(8) char pad[bedrocktools::sdk::offsets::OverlayMesh::RenderMeshDataSize]{};
-        memset(pad, 0, sizeof(pad));
-        s_renderMesh(screenContext, tessellator, matInner, pad);
+    const int verticalRows = verticalSpacing > 0.0f
+        ? static_cast<int>(std::floor((top - bottom) / verticalSpacing)) + 1 : 0;
+    const int verticalColumns = horizontalSpacing > 0 ? chunkSize / horizontalSpacing + 1 : 0;
+    constexpr int adjacentColumns = 12;
+    const int lineCount = (verticalRows + verticalColumns) * 4 + adjacentColumns;
+    s_tessBegin(tessellator, nullptr, 4, lineCount * 2, 0);
+
+    const auto setColor = [&](std::uint32_t color) {
+        s_tessColor(tessellator, ((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f,
+                    (color & 0xFF) / 255.0f, (color >> 24) / 255.0f);
+    };
+    const auto verticalLine = [&](float lineX, float lineZ) {
+        s_tessVertex(tessellator, lineX, bottom - camY, lineZ);
+        s_tessVertex(tessellator, lineX, top - camY, lineZ);
+    };
+    const auto verticalRing = [&](float offset) {
+        verticalLine(x + offset, z);
+        verticalLine(x + offset, z + chunkSize);
+        verticalLine(x, z + offset);
+        verticalLine(x + chunkSize, z + offset);
     };
 
-    const float bottom = -64.0f;
-    const float top = 320.0f;
-    const int chunkSize = 16;
-    
-    bedrocktools::sdk::Vec3 anchor = {
-        std::floor(g_playerPos.x / 16.0f) * 16.0f,
-        0.0f,
-        std::floor(g_playerPos.z / 16.0f) * 16.0f
-    };
+    if (verticalColumns) {
+        setColor(g_chunkBorderMod->cornerColor);
+        verticalRing(0.0f);
+        if (chunkSize % horizontalSpacing == 0) verticalRing(chunkSize);
+    }
+    setColor(g_chunkBorderMod->midColor);
+    for (int column = 1; column < verticalColumns && column * horizontalSpacing < chunkSize; ++column) {
+        verticalRing(static_cast<float>(column * horizontalSpacing));
+    }
+    for (int row = 0; row < verticalRows; ++row) {
+        const float y = bottom + row * verticalSpacing - camY;
+        s_tessVertex(tessellator, x, y, z);
+        s_tessVertex(tessellator, x + chunkSize, y, z);
+        s_tessVertex(tessellator, x, y, z);
+        s_tessVertex(tessellator, x, y, z + chunkSize);
+        s_tessVertex(tessellator, x + chunkSize, y, z);
+        s_tessVertex(tessellator, x + chunkSize, y, z + chunkSize);
+        s_tessVertex(tessellator, x, y, z + chunkSize);
+        s_tessVertex(tessellator, x + chunkSize, y, z + chunkSize);
+    }
 
-    const float vls = g_chunkBorderMod->vertLineSpacing;
-    const int hls = g_chunkBorderMod->horizLineSpacing;
-    
-    uint32_t cornerCol = g_chunkBorderMod->cornerColor;
-    uint32_t midCol = g_chunkBorderMod->midColor;
-    uint32_t adjCol = g_chunkBorderMod->adjColor;
-
-    std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> cornerLines;
-    std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> midLines;
-    std::vector<std::pair<bedrocktools::sdk::Vec3, bedrocktools::sdk::Vec3>> adjLines;
-
-    if (hls > 0) {
-        for (int i = 0; i <= chunkSize / hls; ++i) {
-            const float offset = static_cast<float>(i * hls);
-            auto& targetList = (i * hls == 0 || i * hls == chunkSize) ? cornerLines : midLines;
-
-            targetList.push_back({bedrocktools::sdk::Vec3(anchor.x + offset, bottom, anchor.z), bedrocktools::sdk::Vec3(anchor.x + offset, top, anchor.z)});
-            targetList.push_back({bedrocktools::sdk::Vec3(anchor.x + offset, bottom, anchor.z + chunkSize), bedrocktools::sdk::Vec3(anchor.x + offset, top, anchor.z + chunkSize)});
-            targetList.push_back({bedrocktools::sdk::Vec3(anchor.x, bottom, anchor.z + offset), bedrocktools::sdk::Vec3(anchor.x, top, anchor.z + offset)});
-            targetList.push_back({bedrocktools::sdk::Vec3(anchor.x + static_cast<float>(chunkSize), bottom, anchor.z + offset), bedrocktools::sdk::Vec3(anchor.x + static_cast<float>(chunkSize), top, anchor.z + offset)});
+    setColor(g_chunkBorderMod->adjColor);
+    for (int column = -1; column <= 2; ++column) {
+        for (int row = -1; row <= 2; ++row) {
+            if (column >= 0 && column <= 1 && row >= 0 && row <= 1) continue;
+            verticalLine(x + column * chunkSize, z + row * chunkSize);
         }
     }
 
-    if (vls > 0.0f) {
-        for (float y = bottom; y <= top; y += vls) {
-            midLines.push_back({bedrocktools::sdk::Vec3(anchor.x, y, anchor.z), bedrocktools::sdk::Vec3(anchor.x + chunkSize, y, anchor.z)});
-            midLines.push_back({bedrocktools::sdk::Vec3(anchor.x, y, anchor.z), bedrocktools::sdk::Vec3(anchor.x, y, anchor.z + chunkSize)});
-            midLines.push_back({bedrocktools::sdk::Vec3(anchor.x + chunkSize, y, anchor.z), bedrocktools::sdk::Vec3(anchor.x + chunkSize, y, anchor.z + chunkSize)});
-            midLines.push_back({bedrocktools::sdk::Vec3(anchor.x, y, anchor.z + chunkSize), bedrocktools::sdk::Vec3(anchor.x + chunkSize, y, anchor.z + chunkSize)});
-        }
-    }
-
-    for (int x = -1; x <= 2; ++x) {
-        for (int z = -1; z <= 2; ++z) {
-            if (x >= 0 && x <= 1 && z >= 0 && z <= 1) continue;
-
-            adjLines.push_back({
-                bedrocktools::sdk::Vec3(anchor.x + x * chunkSize, bottom, anchor.z + z * chunkSize),
-                bedrocktools::sdk::Vec3(anchor.x + x * chunkSize, top, anchor.z + z * chunkSize)
-            });
-        }
-    }
-
-    drawBatchedLines(cornerLines, cornerCol);
-    drawBatchedLines(midLines, midCol);
-    drawBatchedLines(adjLines, adjCol);
-
+    alignas(8) char renderData[bedrocktools::sdk::offsets::OverlayMesh::RenderMeshDataSize]{};
+    s_renderMesh(screenContext, tessellator, matInner, renderData);
 }
 
 ChunkBorderModule::ChunkBorderModule()
@@ -155,11 +130,6 @@ ChunkBorderModule::ChunkBorderModule()
     midColor = 0xFF00FFFF;    
     adjColor = 0xFFFF0000;    
 
-    m_patched = false;
-    m_patchTarget = nullptr;
-    m_tessBeginAddr = nullptr;
-    m_tessColorAddr = nullptr;
-    m_tessVertexAddr = nullptr;
     g_chunkBorderMod = this;
 }
 
@@ -168,19 +138,14 @@ ChunkBorderModule::~ChunkBorderModule() {
 }
 
 void ChunkBorderModule::onInit() {
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderLevel);
-    if (addr != 0) {
-        m_patchTarget = (void*)addr;
-    }
-
     uintptr_t tb = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorBegin);
-    if (tb) { m_tessBeginAddr = (void*)tb; s_tessBegin = (Tessellator_begin_t)tb; }
+    if (tb) s_tessBegin = (Tessellator_begin_t)tb;
 
     uintptr_t tc = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorColor);
-    if (tc) { m_tessColorAddr = (void*)tc; s_tessColor = (Tessellator_color_t)tc; }
+    if (tc) s_tessColor = (Tessellator_color_t)tc;
 
     uintptr_t tv = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorVertex);
-    if (tv) { m_tessVertexAddr = (void*)tv; s_tessVertex = (Tessellator_vertex_t)tv; }
+    if (tv) s_tessVertex = (Tessellator_vertex_t)tv;
 
     uintptr_t rm = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MeshHelpersRenderMeshImmediately2);
     if (rm) {
@@ -190,13 +155,8 @@ void ChunkBorderModule::onInit() {
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_chunkBorderTickCallback(event.player); });
 }
 
-void ChunkBorderModule::applyPatch() {
-    if (m_patched || !m_patchTarget) return;
-    m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig) != nullptr;
-}
-
 void ChunkBorderModule::onEnable() {
-    applyPatch();
+    bedrocktools::core::worldrender::subscribe(bedrocktools::core::worldrender::Phase::After, renderWorldOverlay);
 }
 
 void ChunkBorderModule::onDisable() {

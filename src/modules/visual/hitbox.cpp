@@ -1,6 +1,6 @@
 #include "hitbox.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
-#include "core/memory/Hooks.hpp"
+#include "core/WorldRenderPass.hpp"
 #include "core/RenderState.hpp"
 #include "sdk/world/NearbyActors.hpp"
 #include <bedrocktools/sdk/Memory.hpp>
@@ -29,7 +29,6 @@ static Actor_isPlayer_t                   s_actorIsPlayer = nullptr;
 static Actor_isInvisible_t                s_actorIsInvisible = nullptr;
 
 
-static void (*_renderLevel_orig)(void* _this, void* screenContext, void* a3);
 
 static bedrocktools::sdk::Vec3 g_playerPos = {0.f, 0.f, 0.f};
 static void* g_localPlayerPtr = nullptr;
@@ -86,11 +85,7 @@ static bool hasCategory(void* actor, uint32_t categoryBit) {
 
 
 
-static void _renderLevel_hook(void* _this, void* screenContext, void* a3) {
-    if (_renderLevel_orig) {
-        _renderLevel_orig(_this, screenContext, a3);
-    }
-
+static void renderWorldOverlay(void* _this, void* screenContext) {
     if (!g_hitboxMod || !g_hitboxMod->enabled) return;
     if (!g_localPlayerPtr) return;
     if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) return;
@@ -224,11 +219,6 @@ HitboxModule::HitboxModule()
 
     showInMenu = true;
 
-    m_patched = false;
-    m_patchTarget = nullptr;
-    m_tessBeginAddr = nullptr;
-    m_tessColorAddr = nullptr;
-    m_tessVertexAddr = nullptr;
     g_hitboxMod = this;
 }
 
@@ -237,19 +227,14 @@ HitboxModule::~HitboxModule() {
 }
 
 void HitboxModule::onInit() {
-    uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderLevel);
-    if (addr != 0) {
-        m_patchTarget = (void*)addr;
-    }
-
     uintptr_t tb = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorBegin);
-    if (tb) { m_tessBeginAddr = (void*)tb; s_tessBegin = (Tessellator_begin_t)tb; }
+    if (tb) s_tessBegin = (Tessellator_begin_t)tb;
 
     uintptr_t tc = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorColor);
-    if (tc) { m_tessColorAddr = (void*)tc; s_tessColor = (Tessellator_color_t)tc; }
+    if (tc) s_tessColor = (Tessellator_color_t)tc;
 
     uintptr_t tv = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::TessellatorVertex);
-    if (tv) { m_tessVertexAddr = (void*)tv; s_tessVertex = (Tessellator_vertex_t)tv; }
+    if (tv) s_tessVertex = (Tessellator_vertex_t)tv;
 
     uintptr_t rm = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MeshHelpersRenderMeshImmediately2);
     if (rm) {
@@ -267,13 +252,8 @@ void HitboxModule::onInit() {
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_hitboxTickCallback(event.player); });
 }
 
-void HitboxModule::applyPatch() {
-    if (m_patched || !m_patchTarget) return;
-    m_patched = bedrocktools::hooks::install(m_patchTarget, (void*)_renderLevel_hook, (void**)&_renderLevel_orig) != nullptr;
-}
-
 void HitboxModule::onEnable() {
-    applyPatch();
+    bedrocktools::core::worldrender::subscribe(bedrocktools::core::worldrender::Phase::After, renderWorldOverlay);
 }
 
 void HitboxModule::onDisable() {

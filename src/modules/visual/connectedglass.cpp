@@ -7,7 +7,6 @@
 #include <bedrocktools/sdk/render/Block.hpp>
 #include <bedrocktools/sdk/render/ChunkMesh.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
-#include <bedrocktools/events/EventBus.hpp>
 
 #include <algorithm>
 #include <array>
@@ -84,7 +83,6 @@ using PipelineFn = bool (*)(const void*, bool);
 using BlockGraphicsFn = const void* (*)(const void*);
 
 std::atomic_bool g_enabled{false};
-std::atomic_bool g_rebuildPending{false};
 std::atomic_bool g_connectGlassBlocks{true};
 std::atomic_bool g_connectGlassPanes{true};
 std::atomic_bool g_connectDifferentColors{true};
@@ -139,21 +137,19 @@ bool hasGlassColor(std::string_view name, std::string_view suffix) {
 }
 
 GlassInfo classifyGlassName(std::string_view rawName, const void* identity = nullptr) {
+    const bool pane = rawName.ends_with("glass_pane");
+    if (!pane && !rawName.ends_with("glass")) return {};
     if (rawName.find(':') != std::string_view::npos && !rawName.starts_with("minecraft:")) return {};
-    const std::string_view name = stripNamespace(rawName);
-    const bool pane = name == "glass_pane"
-        || name == "hard_glass_pane"
-        || name == "stained_glass_pane"
-        || name == "hard_stained_glass_pane"
-        || hasGlassColor(name, "_stained_glass_pane");
-    const bool block = name == "glass"
-        || name == "tinted_glass"
-        || name == "hard_glass"
-        || name == "stained_glass"
-        || name == "hard_stained_glass"
-        || hasGlassColor(name, "_stained_glass");
-    if (pane) return {GlassShape::Pane, name, identity};
-    if (block) return {GlassShape::Block, name, identity};
+    const auto name = stripNamespace(rawName);
+    if (pane) {
+        if (name == "glass_pane" || name == "hard_glass_pane" || name == "stained_glass_pane"
+            || name == "hard_stained_glass_pane" || hasGlassColor(name, "_stained_glass_pane")) {
+            return {GlassShape::Pane, name, identity};
+        }
+    } else if (name == "glass" || name == "tinted_glass" || name == "hard_glass"
+        || name == "stained_glass" || name == "hard_stained_glass" || hasGlassColor(name, "_stained_glass")) {
+        return {GlassShape::Block, name, identity};
+    }
     return {};
 }
 
@@ -379,7 +375,7 @@ void renderFace(
 
     std::optional<TextureCopy> texture;
     do {
-        if (!g_enabled.load(std::memory_order_relaxed)
+        if (!g_enabled.load(std::memory_order_relaxed) || !faceEnabled(face)
             || !tessellator || !block || !position || !inputTexture
             || !g_getBlock || !g_isSolidBlockingBlock
             || !g_textureCopyCtor || !g_textureDtor) break;
@@ -598,11 +594,6 @@ bedrocktools::hooks::Handle installHook(bedrocktools::memory::SignatureId id, vo
     return bedrocktools::hooks::install(reinterpret_cast<void*>(address), detour, reinterpret_cast<void**>(original));
 }
 
-void rebuildPendingMeshes(bedrocktools::sdk::ClientInstance* client) {
-    if (!g_rebuildPending.exchange(false, std::memory_order_acq_rel)) return;
-    if (!bedrocktools::core::terrain::invalidateAll(client)) g_rebuildPending.store(true, std::memory_order_release);
-}
-
 }
 
 ConnectedGlassModule::ConnectedGlassModule()
@@ -675,21 +666,18 @@ void ConnectedGlassModule::installHooks() {
 
 void ConnectedGlassModule::onInit() {
     applySettings();
-    bedrocktools::events::bus().subscribe<bedrocktools::events::ClientInstanceUpdateEvent>([](auto& event) {
-        rebuildPendingMeshes(event.clientInstance);
-    });
 }
 
 void ConnectedGlassModule::onEnable() {
     applySettings();
     if (!m_hooked) installHooks();
     g_enabled.store(m_hooked, std::memory_order_release);
-    if (m_hooked) g_rebuildPending.store(true, std::memory_order_release);
+    if (m_hooked) bedrocktools::core::terrain::requestRebuild();
 }
 
 void ConnectedGlassModule::onDisable() {
     g_enabled.store(false, std::memory_order_release);
-    if (m_hooked) g_rebuildPending.store(true, std::memory_order_release);
+    if (m_hooked) bedrocktools::core::terrain::requestRebuild();
 }
 
 void ConnectedGlassModule::loadConfig(const nlohmann::json& j) {
@@ -708,7 +696,7 @@ void ConnectedGlassModule::loadConfig(const nlohmann::json& j) {
     affectBottomFace = j.value("affectBottomFace", affectBottomFace);
     borderWidth = j.value("borderWidth", borderWidth);
     applySettings();
-    if (enabled && m_hooked) g_rebuildPending.store(true, std::memory_order_release);
+    if (enabled && m_hooked) bedrocktools::core::terrain::requestRebuild();
 }
 
 void ConnectedGlassModule::saveConfig(nlohmann::json& j) {

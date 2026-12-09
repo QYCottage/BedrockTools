@@ -2,6 +2,7 @@
 #include <bedrocktools/Version.hpp>
 
 #include "core/memory/Hooks.hpp"
+#include "core/TerrainBuild.hpp"
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/offsets/UI.hpp>
@@ -19,18 +20,17 @@ namespace {
 using namespace bedrocktools::events;
 using bedrocktools::memory::SignatureId;
 
-struct InteractionResultValue {
-    std::uint8_t value;
-};
+using ItemUseResult = std::uint64_t;
+using ItemUseOnResult = std::uint32_t;
 
 using VersionStringFn = std::string(*)(void*);
 using NormalTickFn = void(*)(void*);
 using StartDestroyBlockFn = bool(*)(void*, const void*, std::uint8_t, bool*);
 using StopDestroyBlockFn = void(*)(void*, const void*);
 using StartBuildBlockFn = void(*)(void*, const void*, std::uint8_t, std::uint32_t);
-using UseItemFn = InteractionResultValue(*)(void*, void*, std::uint32_t);
+using UseItemFn = ItemUseResult(*)(void*, void*, std::uint32_t);
 using UseItemAsAttackFn = bool(*)(void*, void*, const void*, std::uint32_t);
-using UseItemOnFn = InteractionResultValue(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
+using UseItemOnFn = ItemUseOnResult(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
 using InteractFn = bool(*)(void*, void*, const void*, std::uint32_t);
 using AttackFn = bool(*)(void*, void*, bool, const void*);
 using ClientInstanceUpdateFn = void*(*)(void*, bool);
@@ -100,12 +100,12 @@ private:
     bool mOuter;
 };
 
-bool interactionSucceeded(InteractionResultValue result) {
-    return (result.value & 1u) != 0;
+bool interactionSucceeded(ItemUseResult result) {
+    return (result & 1u) != 0;
 }
 
-bool interactionSwings(InteractionResultValue result) {
-    return (result.value & 2u) != 0;
+bool interactionSwings(ItemUseOnResult result) {
+    return (result & 2u) != 0;
 }
 
 bool itemStackHasItem(const void* itemStack) {
@@ -172,16 +172,16 @@ void survivalModeStartBuildBlockDetour(void* gameMode, const void* position, std
     scope.publish(GameModeAction::StartBuildBlock);
 }
 
-InteractionResultValue gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+ItemUseResult gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
-    const auto result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : InteractionResultValue{};
+    const auto result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : ItemUseResult{};
     scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
 
-InteractionResultValue survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+ItemUseResult survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
-    const auto result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : InteractionResultValue{};
+    const auto result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : ItemUseResult{};
     scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
@@ -200,16 +200,16 @@ bool survivalModeUseItemAsAttackDetour(void* gameMode, void* item, const void* d
     return result;
 }
 
-InteractionResultValue gameModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
+ItemUseOnResult gameModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
-    const auto result = gameModeUseItemOnOriginal ? gameModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
+    const auto result = gameModeUseItemOnOriginal ? gameModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : ItemUseOnResult{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item)))) scope.publish(GameModeAction::UseItemOn);
     return result;
 }
 
-InteractionResultValue survivalModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
+ItemUseOnResult survivalModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
-    const auto result = survivalModeUseItemOnOriginal ? survivalModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
+    const auto result = survivalModeUseItemOnOriginal ? survivalModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : ItemUseOnResult{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item)))) scope.publish(GameModeAction::UseItemOn);
     return result;
 }
@@ -244,6 +244,7 @@ void* clientUpdateDetour(void* clientInstance, bool value) {
     void* result = clientUpdateOriginal ? clientUpdateOriginal(clientInstance, value) : nullptr;
     ClientInstanceUpdateEvent event{reinterpret_cast<bedrocktools::sdk::ClientInstance*>(clientInstance)};
     bus().publish(event);
+    terrain::flushRebuild(event.clientInstance);
     return result;
 }
 
