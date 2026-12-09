@@ -35,6 +35,10 @@ inline constexpr std::uint32_t IndexMask = 0x3FFFF;
 inline constexpr std::uint32_t GenerationMask = 0xFFFC0000;
 }
 
+namespace ActorEquipment {
+inline constexpr std::uint32_t ComponentId = 0xB06141A9;
+}
+
 namespace MoveInput {
 inline constexpr std::uint32_t ComponentId = 0x018B1887;
 inline constexpr std::size_t Size = 0x64;

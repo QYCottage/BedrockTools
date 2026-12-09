@@ -1,5 +1,6 @@
 #include "skinstealer.hpp"
 #include "modules/ModuleRegistry.hpp"
+#include "core/SkinAccess.hpp"
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
@@ -17,23 +18,11 @@
 #include <errno.h>
 
 
-using LevelGetHitResultFn = void*(*)(void*);
-static LevelGetHitResultFn getHitResultFn = nullptr;
-
-using HitResultGetEntityFn = void*(*)(void*);
-static HitResultGetEntityFn getEntityFn = nullptr;
-
-using ActorIsPlayerFn = bool(*)(void*);
+using ActorIsPlayerFn = bool (*)(void*);
+using ActorGetNameTagFn = std::string (*)(void*);
 static ActorIsPlayerFn isPlayerFn = nullptr;
-
+static ActorGetNameTagFn getNameTagFn = nullptr;
 static SkinStealerModule* g_skinStealer = nullptr;
-static void* g_localPlayerNative = nullptr;
-
-static void onTickHook(void* _this) {
-    if (g_skinStealer && g_skinStealer->enabled) {
-        g_localPlayerNative = _this;
-    }
-}
 
 static std::string stripColors(const std::string& input) {
     std::string output;
@@ -52,79 +41,21 @@ static std::string stripColors(const std::string& input) {
     return output;
 }
 
-static void dumpSkin(void* targetPlayer) {
-    if (!targetPlayer) return;
-    
-    void* skinRefPtr = *(void**)((uintptr_t)targetPlayer + bedrocktools::sdk::offsets::Player::mSkin);
-    if (!skinRefPtr) return;
-    
-    void* skinImplSharedPtrBase = (void*)((uintptr_t)skinRefPtr + bedrocktools::sdk::offsets::SerializedSkinRef::mSkinImpl);
-    void* threadOwner = *(void**)skinImplSharedPtrBase;
-    if (!threadOwner) return;
-    
-    void* skinImpl = (void*)((uintptr_t)threadOwner + bedrocktools::sdk::offsets::ThreadOwner::mObject);
-    if (!skinImpl) return;
-    
-    void* targetImage = (void*)((uintptr_t)skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinImage);
-    
-    bool isPersona = *(bool*)((uintptr_t)skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mIsPersona);
-    if (isPersona) {
-        uintptr_t vecBegin = *(uintptr_t*)((uintptr_t)skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinAnimatedImages);
-        uintptr_t vecEnd   = *(uintptr_t*)((uintptr_t)skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinAnimatedImages + 8);
-        
-        for (uintptr_t ptr = vecBegin; ptr < vecEnd; ptr += bedrocktools::sdk::offsets::AnimatedImageData::Size) {
-            uint32_t type = *(uint32_t*)(ptr + bedrocktools::sdk::offsets::AnimatedImageData::mType);
-            if (type == 3 || type == 2) { 
-                targetImage = (void*)(ptr + bedrocktools::sdk::offsets::AnimatedImageData::mImage);
-                if (type == 3) break;
-            }
-        }
-    }
-    
-    uint32_t width = *(uint32_t*)((uintptr_t)targetImage + bedrocktools::sdk::offsets::SkinImage::mWidth);
-    uint32_t height = *(uint32_t*)((uintptr_t)targetImage + bedrocktools::sdk::offsets::SkinImage::mHeight);
-    
-    if (width == 0 || height == 0) return;
-    
-    std::string* pFilteredNameTag = (std::string*)((uintptr_t)targetPlayer + bedrocktools::sdk::offsets::Actor::mFilteredNameTag);
-    std::string cleanName = "unknown_player";
-    if (pFilteredNameTag && !pFilteredNameTag->empty()) {
-        cleanName = stripColors(*pFilteredNameTag);
-        if (cleanName.empty()) cleanName = "unknown_player";
-    }
-    
-    std::string configPath = bedrocktools::config::ConfigManager::get().getConfigPath();
-    size_t lastSlash = configPath.find_last_of('/');
-    std::string configDir = (lastSlash != std::string::npos) ? configPath.substr(0, lastSlash) : "/sdcard/games/BedrockTools";
-    
-    std::string outPath = configDir + "/" + cleanName + "_skin.png";
-    
-    void* pixels = *(void**)((uintptr_t)targetImage + bedrocktools::sdk::offsets::Image::mBytesOffset);
-    if (!pixels) return;
-    
-    int result = stbi_write_png(outPath.c_str(), width, height, 4, pixels, width * 4);
-    if (result != 0 && g_skinStealer) {
-        g_skinStealer->showStealMessage(cleanName);
-    }
-}
+static bool dumpSkin(void* player) {
+    const auto image = bedrocktools::core::skin::fromPlayer(player);
+    if (!image) return false;
 
-static bool onAttackHook(void* mode, void* actor, void* a3, void* a4) {
-    if (g_skinStealer && g_skinStealer->enabled) {
-        if (g_localPlayerNative) {
-            void* level_ptr = *(void**)((uintptr_t)g_localPlayerNative + bedrocktools::sdk::offsets::Actor::mLevel);
-            if (level_ptr && getHitResultFn) {
-                void* hit = getHitResultFn(level_ptr);
-                if (hit && getEntityFn && isPlayerFn) {
-                    void* entity = getEntityFn(hit);
-                    if (entity && isPlayerFn(entity)) {
-                        dumpSkin(entity);
-                        return false; 
-                    }
-                }
-            }
-        }
-    }
-    return true; 
+    auto name = getNameTagFn ? stripColors(getNameTagFn(player)) : std::string{};
+    if (name.empty()) name = "unknown_player";
+    if (name.size() > 128) name.resize(128);
+    const auto configPath = bedrocktools::config::ConfigManager::get().getConfigPath();
+    const auto slash = configPath.find_last_of('/');
+    const auto directory = slash != std::string::npos
+        ? configPath.substr(0, slash) : "/sdcard/games/BedrockTools";
+    const auto path = directory + "/" + name + "_skin.png";
+    if (!stbi_write_png(path.c_str(), image.width, image.height, 4, image.pixels, image.width * 4)) return false;
+    g_skinStealer->showStealMessage(name);
+    return true;
 }
 
 SkinStealerModule::SkinStealerModule()
@@ -137,25 +68,14 @@ SkinStealerModule::~SkinStealerModule() {
 }
 
 void SkinStealerModule::onInit() {
-    uintptr_t getHitResultAddr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelGetHitResult);
-    if (getHitResultAddr) {
-        getHitResultFn = reinterpret_cast<LevelGetHitResultFn>(getHitResultAddr);
-    }
-    
-    uintptr_t getEntityAddr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::HitResultGetEntity);
-    if (getEntityAddr) {
-        getEntityFn = reinterpret_cast<HitResultGetEntityFn>(getEntityAddr);
-    }
-    
-    uintptr_t isPlayerAddr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorIsPlayer);
-    if (isPlayerAddr) {
-        isPlayerFn = reinterpret_cast<ActorIsPlayerFn>(isPlayerAddr);
-    }
-    
-    bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { onTickHook(event.player); });
-    
+    using bedrocktools::memory::SignatureId;
+    using bedrocktools::memory::resolve;
+    isPlayerFn = reinterpret_cast<ActorIsPlayerFn>(resolve(SignatureId::ActorIsPlayer));
+    getNameTagFn = reinterpret_cast<ActorGetNameTagFn>(resolve(SignatureId::ActorGetNameTag));
+
     bedrocktools::events::bus().subscribe<bedrocktools::events::AttackEvent>([](auto& event) {
-        if (!onAttackHook(event.gameMode, event.target, event.argument2, event.argument3)) event.cancel();
+        if (g_skinStealer && g_skinStealer->enabled && event.target &&
+            isPlayerFn && isPlayerFn(event.target) && dumpSkin(event.target)) event.cancel();
     });
 }
 

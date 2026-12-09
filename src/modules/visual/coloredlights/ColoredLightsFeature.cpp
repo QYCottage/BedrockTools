@@ -162,9 +162,8 @@ Emitter getEmitter(const Block* block) {
     if (!block) return {};
     const int emission = block->lightEmission();
     if (emission <= 0 || emission > 15) return {};
-    const auto* fullName = block->fullName();
-    if (!fullName || fullName->size() > 256) return {};
-    std::string_view name = *fullName;
+    auto name = block->fullNameView();
+    if (name.empty() || name.size() > 256) return {};
     const auto separator = name.find(':');
     if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
 

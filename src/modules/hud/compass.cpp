@@ -11,6 +11,7 @@ static CompassModule* g_compassMod = nullptr;
 static void s_compassCallback(bedrocktools::sdk::Player* player) {
     if (!g_compassMod || !g_compassMod->enabled || !player) return;
     const auto rotation = player->rotation();
+    if (!std::isfinite(rotation.x) || !std::isfinite(rotation.y)) return;
     g_compassMod->m_pitch = rotation.x;
     g_compassMod->m_yaw = rotation.y;
 }

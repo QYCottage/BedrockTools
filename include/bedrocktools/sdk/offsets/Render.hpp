@@ -6,14 +6,15 @@
 namespace bedrocktools::sdk::offsets {
 
 namespace LevelRendererPlayer {
-inline constexpr std::size_t mFogColorRed = 0x41C;
-inline constexpr std::size_t mFogColorGreen = 0x420;
-inline constexpr std::size_t mFogColorBlue = 0x424;
-inline constexpr std::size_t mBaseFogStart = 0x42C;
-inline constexpr std::size_t mBaseFogEnd = 0x430;
+inline constexpr std::size_t mFogColorRed = 0x424;
+inline constexpr std::size_t mFogColorGreen = 0x428;
+inline constexpr std::size_t mFogColorBlue = 0x42C;
+inline constexpr std::size_t mBaseFogStart = 0x434;
+inline constexpr std::size_t mBaseFogEnd = 0x438;
 inline constexpr std::size_t mCurrentFogDensityMax = 0x45C;
-inline constexpr std::size_t mCamPos = 0x614;
-inline constexpr std::size_t mSelectionOverlayMaterial = 0x10A0;
+inline constexpr std::size_t mCamPos = 0x61C;
+inline constexpr std::size_t mSelectionOverlayMaterial = 0x1030;
+inline constexpr std::size_t mSelectionBoxMaterial = 0x1090;
 }
 
 namespace ScreenContext {
@@ -55,12 +56,9 @@ inline constexpr std::size_t mSize = 0x70;
 }
 
 namespace NameTag {
-inline constexpr std::size_t mExtractNameTagsPatchOffset = 0x19C;
 }
 
 namespace ItemInHandRenderer {
-inline constexpr std::size_t mRenderFirstPersonTransformPatchOffset1 = 0x2CAC;
-inline constexpr std::size_t mRenderFirstPersonTransformPatchOffset2 = 0x2CB0;
 }
 
 namespace BlockTessellator {
@@ -106,7 +104,7 @@ inline constexpr std::size_t mPosition = 0x38;
 
 namespace Block {
 inline constexpr std::size_t mBlockType = 0x68;
-inline constexpr std::size_t mLightEmission = 0xA4;
+inline constexpr std::size_t mLightEmission = 0xA5;
 }
 
 namespace BlockType {
@@ -114,11 +112,12 @@ inline constexpr std::size_t mNameInfo = 0x88;
 }
 
 namespace NameInfo {
-inline constexpr std::size_t mFullName = 0x40;
+inline constexpr std::size_t mFullName = 0x48;
 }
 
 namespace HashedString {
 inline constexpr std::size_t mString = 0x8;
+inline constexpr std::size_t mStringKind = 0x20;
 }
 
 namespace TextureUVCoordinateSet {
@@ -144,7 +143,7 @@ inline constexpr std::uint8_t DontRotate = 5;
 
 namespace LevelRenderer {
 inline constexpr std::size_t mRenderChunkCoordinators = 0x28;
-inline constexpr std::size_t mLevelRendererPlayer = 0x430;
+inline constexpr std::size_t mLevelRendererPlayer = 0x440;
 }
 
 namespace HashTable {
@@ -162,7 +161,7 @@ inline constexpr std::size_t mDimensionId = 0x68;
 }
 
 namespace CameraComponent {
-inline constexpr std::size_t mOrientation = 0x28;
+inline constexpr std::size_t mOrientation = 0x30;
 }
 
 }

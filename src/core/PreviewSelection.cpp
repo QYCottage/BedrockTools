@@ -58,9 +58,8 @@ struct ContainerSelection {
 std::vector<ContainerSelection> containers;
 
 void* localPlayer(void* client) {
-    void** table = client ? *reinterpret_cast<void***>(client) : nullptr;
-    const auto slot = sdk::offsets::VTable::ClientInstanceGetLocalPlayer;
-    return table && table[slot] ? reinterpret_cast<void* (*)(void*)>(table[slot])(client) : nullptr;
+    const auto address = memory::resolve(memory::SignatureId::ClientInstanceGetLocalPlayer);
+    return client && address ? reinterpret_cast<void* (*)(void*)>(address)(client) : nullptr;
 }
 
 void synchronize(void* client, void* player, void* level, void* dimension) {
@@ -188,12 +187,8 @@ Selection current(void* uiContext) {
         result.inContainer = true;
         auto& selected = containers.back();
         PollScope scope;
-        void** table = *reinterpret_cast<void***>(selected.controller);
-        const auto slot = sdk::offsets::VTable::ContainerScreenControllerGetSelectedSlotInfo;
         SelectedSlotInfo info{nullptr, -1};
-        if (table && table[slot]) {
-            info = reinterpret_cast<GetSelectedSlotInfoFn>(table[slot])(selected.controller);
-        }
+        if (getSelectedSlotInfoOriginal) info = getSelectedSlotInfoOriginal(selected.controller);
         const bool valid = info.slot && info.slot->index >= 0 && !info.slot->collection.empty();
         if (valid) {
             if (selected.collection != info.slot->collection || selected.index != info.slot->index) {
@@ -208,9 +203,8 @@ Selection current(void* uiContext) {
             ++revision;
         }
     } else {
-        void** table = *reinterpret_cast<void***>(result.player);
-        const auto slot = sdk::offsets::VTable::PlayerGetCarriedItem;
-        if (table && table[slot]) result.stack = reinterpret_cast<void* (*)(void*)>(table[slot])(result.player);
+        const auto address = memory::resolve(memory::SignatureId::PlayerGetCarriedItem);
+        if (address) result.stack = reinterpret_cast<void* (*)(void*)>(address)(result.player);
     }
     if (!validStack(result.stack)) result.stack = nullptr;
     result.revision = revision;

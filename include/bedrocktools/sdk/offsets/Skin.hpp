@@ -6,6 +6,7 @@ namespace bedrocktools::sdk::offsets {
 
 namespace Image {
 inline constexpr std::size_t mBytesOffset = 0x18;
+inline constexpr std::size_t mBytesSize = 0x28;
 }
 
 namespace SerializedSkinRef {
@@ -17,9 +18,9 @@ inline constexpr std::size_t mObject = 0;
 }
 
 namespace SerializedSkinImpl {
-inline constexpr std::size_t mSkinImage = 120;
-inline constexpr std::size_t mIsPersona = 442;
-inline constexpr std::size_t mSkinAnimatedImages = 216;
+inline constexpr std::size_t mSkinImage = 0x60;
+inline constexpr std::size_t mIsPersona = 0x1A2;
+inline constexpr std::size_t mSkinAnimatedImages = 0xC0;
 }
 
 namespace AnimatedImageData {

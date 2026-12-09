@@ -1,11 +1,18 @@
 #pragma once
 
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <bedrocktools/sdk/Memory.hpp>
 #include <array>
 #include <cstddef>
 #include <cstring>
 
 namespace bedrocktools::core {
+
+inline void* selectionBoxMaterial(void* playerRenderer) {
+    if (!playerRenderer) return nullptr;
+    auto* material = static_cast<std::byte*>(playerRenderer) + sdk::offsets::LevelRendererPlayer::mSelectionBoxMaterial;
+    return sdk::field<void*>(material, 0) ? material : nullptr;
+}
 
 class ScopedShaderColor {
 public:

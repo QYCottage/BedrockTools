@@ -96,7 +96,7 @@ void restoreInput(sdk::Player* player, bool finishing) {
 }
 
 void discardSession(sdk::Player* player) {
-    if (session.player == player && session.hasInput) {
+    if (samePlayer(player) && session.hasInput) {
         if (auto* input = moveInput(player)) {
             input->mFlagValues.value = static_cast<std::uint16_t>((input->mFlagValues.value & ~movementFlags) | session.inputFlags);
         }
@@ -149,6 +149,12 @@ void updatePlayerDetour(void* camera, void* component, sdk::Player* player) {
                 static_cast<char*>(camera) + sdk::offsets::CameraComponent::mOrientation,
                 sizeof(session.orientation));
         }
+        auto* orientation = static_cast<char*>(camera) + sdk::offsets::CameraComponent::mOrientation;
+        std::array<float, 4> visibleOrientation;
+        std::memcpy(visibleOrientation.data(), orientation, sizeof(visibleOrientation));
+        std::memcpy(orientation, session.orientation.data(), sizeof(session.orientation));
+        updatePlayerOriginal(camera, component, player);
+        std::memcpy(orientation, visibleOrientation.data(), sizeof(visibleOrientation));
         restorePlayer(player);
         restoreInput(player, false);
         MotionBlurCaptureCamera(camera, player);

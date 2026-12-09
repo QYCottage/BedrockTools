@@ -1,9 +1,11 @@
 
 #include "tablist.hpp"
+#include "core/SkinAccess.hpp"
 #include "modules/ModuleRegistry.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <bedrocktools/sdk/world/Actor.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 
 #include <algorithm>
@@ -16,7 +18,7 @@
 constexpr int HEAD_TEX_SIZE = 64;
 using ExpandedHead = std::array<uint8_t, HEAD_TEX_SIZE * HEAD_TEX_SIZE * 4>;
 
-using GetRuntimeActorList_t = std::vector<void*>(*)(void*);
+using GetRuntimeActorList_t = std::vector<void*>(*)(const bedrocktools::sdk::Level*);
 using ActorIsPlayer_t = bool(*)(void*);
 using ActorGetNameTag_t = std::string(*)(void*);
 
@@ -51,45 +53,10 @@ static std::string cleanPlayerName(const std::string& input) {
     return output;
 }
 
-static const void* getSkinImageFromActor(void* actor) {
-    if (!actor) return nullptr;
-
-    auto skinRef = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(actor) + bedrocktools::sdk::offsets::Player::mSkin);
-    if (!skinRef) return nullptr;
-
-    auto threadOwner = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(skinRef) + bedrocktools::sdk::offsets::SerializedSkinRef::mSkinImpl);
-    if (!threadOwner) return nullptr;
-
-    auto skinImpl = reinterpret_cast<uintptr_t>(threadOwner) + bedrocktools::sdk::offsets::ThreadOwner::mObject;
-    auto image = reinterpret_cast<const void*>(skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinImage);
-
-    if (*reinterpret_cast<const bool*>(skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mIsPersona)) {
-        auto begin = *reinterpret_cast<const uintptr_t*>(skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinAnimatedImages);
-        auto end = *reinterpret_cast<const uintptr_t*>(skinImpl + bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinAnimatedImages + sizeof(uintptr_t));
-        if (begin && end >= begin && end - begin <= bedrocktools::sdk::offsets::AnimatedImageData::Size * 64) {
-            for (auto entry = begin; entry < end; entry += bedrocktools::sdk::offsets::AnimatedImageData::Size) {
-                auto type = *reinterpret_cast<const uint32_t*>(entry + bedrocktools::sdk::offsets::AnimatedImageData::mType);
-                if (type == 2 || type == 3) {
-                    image = reinterpret_cast<const void*>(entry + bedrocktools::sdk::offsets::AnimatedImageData::mImage);
-                    if (type == 3) break;
-                }
-            }
-        }
-    }
-
-    return image;
-}
-
 static bool extractHeadFromActor(void* actor, TablistHeadPixels& out) {
-    auto image = getSkinImageFromActor(actor);
-    if (!image) return false;
+    const auto [pixels, width, height] = bedrocktools::core::skin::fromPlayer(actor);
 
-    auto imageAddr = reinterpret_cast<uintptr_t>(image);
-    auto width = *reinterpret_cast<const uint32_t*>(imageAddr + bedrocktools::sdk::offsets::SkinImage::mWidth);
-    auto height = *reinterpret_cast<const uint32_t*>(imageAddr + bedrocktools::sdk::offsets::SkinImage::mHeight);
-    auto pixels = *reinterpret_cast<const uint8_t* const*>(imageAddr + bedrocktools::sdk::offsets::Image::mBytesOffset);
-
-    if (!pixels || width < 64 || width > 256 || height < 32 || height > 256 || width % 64 != 0 || height % 32 != 0) {
+    if (!pixels || width < 64 || width > 256 || height < width / 2 || height > 256 || width % 64 != 0 || height % 32 != 0) {
         return false;
     }
 
@@ -183,18 +150,15 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
     if (++m_refreshTicks < 20) return;
     m_refreshTicks = 0;
 
-    std::vector<void*> actors;
-    auto level = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(localPlayer) + bedrocktools::sdk::offsets::Actor::mLevel);
-    if (level && s_getRuntimeActorList) {
-        auto actorManager = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(level) + bedrocktools::sdk::offsets::Level::mActorManager);
-        if (actorManager) actors = s_getRuntimeActorList(actorManager);
-    }
+    const auto* level = static_cast<const bedrocktools::sdk::Player*>(localPlayer)->level();
+    const auto actors = level && s_getRuntimeActorList
+        ? s_getRuntimeActorList(level) : std::vector<void*>{};
 
     std::vector<TablistPlayerInfo> next;
     next.reserve(actors.size() + 1);
     std::unordered_set<void*> seen;
     seen.reserve(actors.size() + 1);
-    std::unordered_set<std::string> presentHeads;
+    std::unordered_map<std::string, TablistHeadPixels> nextHeads;
 
     auto addPlayer = [&](void* actor, bool trustedPlayer) {
         if (!actor || !seen.emplace(actor).second) return;
@@ -207,20 +171,7 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
         if (m_showHeads) {
             TablistHeadPixels head{};
             if (extractHeadFromActor(actor, head)) {
-                presentHeads.insert(imageKey);
-                bool changed = false;
-                {
-                    std::scoped_lock lock(m_mutex);
-                    const auto found = m_uploadedHeads.find(imageKey);
-                    changed = found == m_uploadedHeads.end() || found->second != head;
-                }
-                if (changed) {
-                    const auto expanded = expandHead(head);
-                    if (pl::modmenu::registerImage(imageKey, expanded, HEAD_TEX_SIZE, HEAD_TEX_SIZE)) {
-                        std::scoped_lock lock(m_mutex);
-                        m_uploadedHeads.insert_or_assign(imageKey, head);
-                    }
-                }
+                nextHeads.emplace(imageKey, head);
             }
         }
 
@@ -235,12 +186,13 @@ void TablistModule::onLocalPlayerTick(void* localPlayer) {
     });
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::erase_if(m_uploadedHeads, [&](const auto& entry) { return !presentHeads.contains(entry.first); });
+    std::erase_if(m_uploadedHeads, [&](const auto& entry) { return !nextHeads.contains(entry.first); });
+    m_pendingHeads.swap(nextHeads);
     m_players.swap(next);
 }
 
 void TablistModule::onInit() {
-    s_getRuntimeActorList = reinterpret_cast<GetRuntimeActorList_t>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorManagerList));
+    s_getRuntimeActorList = reinterpret_cast<GetRuntimeActorList_t>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelGetRuntimeActorList));
     s_actorIsPlayer = reinterpret_cast<ActorIsPlayer_t>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorIsPlayer));
     s_actorGetNameTag = reinterpret_cast<ActorGetNameTag_t>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorGetNameTag));
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { tablistTickCallback(event.player); });
@@ -253,6 +205,7 @@ void TablistModule::onEnable() {
 void TablistModule::onDisable() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_players.clear();
+    m_pendingHeads.clear();
     m_uploadedHeads.clear();
 }
 
@@ -260,6 +213,16 @@ void TablistModule::onFrame() {
     if (!enabled) return;
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_showHeads) {
+        for (const auto& [imageKey, head] : m_pendingHeads) {
+            const auto found = m_uploadedHeads.find(imageKey);
+            if (found != m_uploadedHeads.end() && found->second == head) continue;
+            const auto expanded = expandHead(head);
+            if (pl::modmenu::registerImage(imageKey, expanded, HEAD_TEX_SIZE, HEAD_TEX_SIZE)) {
+                m_uploadedHeads.insert_or_assign(imageKey, head);
+            }
+        }
+    }
     std::vector<PLModMenu_DrawCommand> cmds;
 
     float startX = -20000.f - (m_colWidth / 2.f);
@@ -325,7 +288,7 @@ void TablistModule::onFrame() {
 
         float textX = cellX + 5.f;
 
-        if (m_showHeads) {
+        if (m_showHeads && m_uploadedHeads.contains(player.imageId)) {
             PLModMenu_DrawCommand headCmd = {};
             headCmd.type = PL_DRAW_IMAGE;
             headCmd.x = textX;

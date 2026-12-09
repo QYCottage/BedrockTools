@@ -1,3 +1,4 @@
+#include <bedrocktools/sdk/render/HashedString.hpp>
 #include "mappreview.hpp"
 #include "core/PreviewSelection.hpp"
 #include "core/UiRenderPass.hpp"
@@ -5,7 +6,6 @@
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
-#include <pl/memory/Vtable.hpp>
 
 #include <algorithm>
 #include <array>
@@ -52,29 +52,7 @@ struct Color {
 };
 }
 
-class HashedString {
-public:
-  std::uint64_t hash;
-  std::string value;
-  mutable const HashedString *lastMatch;
-
-  explicit HashedString(const char *text)
-      : hash(computeHash(text ? std::string_view(text) : std::string_view())),
-        value(text ? text : ""), lastMatch(nullptr) {}
-
-private:
-  static std::uint64_t computeHash(std::string_view text) {
-    if (text.empty())
-      return 0;
-    constexpr std::uint64_t Offset = 0xCBF29CE484222325ULL;
-    constexpr std::uint64_t Prime = 0x100000001B3ULL;
-    std::uint64_t result = Offset;
-    for (char ch : text)
-      result = static_cast<std::uint64_t>(static_cast<unsigned char>(ch)) ^
-               (Prime * result);
-    return result;
-  }
-};
+using bedrocktools::sdk::HashedString;
 
 struct MaterialPtr {
   void *sharedPtrData[2]{nullptr, nullptr};
@@ -142,11 +120,6 @@ std::vector<MapRect> cachedRects;
 RenderHoverBoxFn renderHoverBoxOriginal = nullptr;
 bool hooksInstalled = false;
 bedrocktools::hooks::Handle renderHoverBoxHandle = nullptr;
-constexpr const char *MinecraftLibrary = "libminecraftpe.so";
-
-void **getVtable(void *instance) {
-  return instance ? *reinterpret_cast<void ***>(instance) : nullptr;
-}
 
 std::uintptr_t resolveAdrp(std::uint32_t *instructions, std::size_t count,
                            std::uint32_t targetRegister) {
@@ -193,14 +166,11 @@ MaterialPtr getMaterial(const char *name) {
   if (!renderMaterialGroup)
     return {};
   HashedString materialName(name);
-  void **vtable = *reinterpret_cast<void ***>(renderMaterialGroup);
-  if (!vtable ||
-      !vtable[bedrocktools::sdk::offsets::VTable::RenderMaterialGroup_getMaterial])
-    return {};
-  using Fn = MaterialPtr (*)(void *, const HashedString *);
-  return reinterpret_cast<Fn>(
-      vtable[bedrocktools::sdk::offsets::VTable::RenderMaterialGroup_getMaterial])(
-      reinterpret_cast<void *>(renderMaterialGroup), &materialName);
+  using Fn = void (*)(MaterialPtr*, void*, const HashedString*);
+  const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderMaterialGroupGetMaterial);
+  MaterialPtr material;
+  if (address) reinterpret_cast<Fn>(address)(&material, reinterpret_cast<void*>(renderMaterialGroup), &materialName);
+  return material;
 }
 
 void ensureRenderMaterial() {
@@ -437,8 +407,8 @@ void drawMap(void *context, float x, float y, float scale) {
   renderMeshImmediately(screenContext, tessellator, &uiFillMaterial, renderData.data());
 }
 
-bedrocktools::hooks::Handle hookVtable(const char *className, void **original, void *replacement, std::size_t slot) {
-  const auto target = pl::memory::resolveVtableFunction(className, slot, MinecraftLibrary);
+bedrocktools::hooks::Handle hookSignature(bedrocktools::memory::SignatureId id, void **original, void *replacement) {
+    const auto target = bedrocktools::memory::resolve(id);
   if (!target)
     return nullptr;
   return bedrocktools::hooks::install(reinterpret_cast<void *>(target), replacement, original);
@@ -502,10 +472,8 @@ bool installMapPreviewHooks() {
       renderMaterialGroup =
           groupAddress + bedrocktools::sdk::offsets::MaterialGroup::mRenderMaterialGroupOffset;
   }
-  renderHoverBoxHandle = hookVtable(
-      "17HoverTextRenderer", reinterpret_cast<void **>(&renderHoverBoxOriginal),
-      reinterpret_cast<void *>(renderHoverBoxHook),
-      bedrocktools::sdk::offsets::VTable::HoverTextRendererRenderHoverBox);
+  renderHoverBoxHandle = hookSignature(bedrocktools::memory::SignatureId::HoverTextRendererRenderHoverBox, reinterpret_cast<void **>(&renderHoverBoxOriginal),
+      reinterpret_cast<void *>(renderHoverBoxHook));
   bedrocktools::core::preview::initialize();
   hooksInstalled = nbtTreeFind && levelGetMapSavedDataByTag
       && tessellatorBegin && tessellatorColor && tessellatorVertex && renderMeshImmediately
@@ -605,10 +573,9 @@ void MapPreviewRender(void *context) {
     y = std::max(0.0f, selectedAnchorY + AnchorYOffset);
   }
   struct Clip { float x0, x1, y0, y1; };
-  void** table = getVtable(context);
-  if (table && table[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetFullClippingRectangle]) {
-    auto clip = reinterpret_cast<Clip (*)(void*)>(table[
-        bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetFullClippingRectangle])(context);
+  const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextGetFullClippingRectangle);
+  if (context && address) {
+    auto clip = reinterpret_cast<Clip (*)(void*)>(address)(context);
     const float width = MapWidth * scale + FramePadding * 2.0f;
     const float height = MapHeight * scale + FramePadding * 2.0f;
     if (clip.x1 > clip.x0 && clip.y1 > clip.y0) {

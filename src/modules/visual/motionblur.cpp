@@ -506,9 +506,8 @@ void MotionBlurModule::onInit() {
         void* client = event.clientInstance;
         void* player = nullptr;
         if (client) {
-            auto table = *reinterpret_cast<void***>(client);
-            using Fn = void* (*)(void*);
-            if (table) player = reinterpret_cast<Fn>(table[bedrocktools::sdk::offsets::VTable::ClientInstanceGetLocalPlayer])(client);
+            const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetLocalPlayer);
+            if (address) player = reinterpret_cast<void* (*)(void*)>(address)(client);
         }
         m_state->worldActive.store(player != nullptr && !ModuleRegistry::get().keybindBlocked(), std::memory_order_release);
         if (!player || ModuleRegistry::get().keybindBlocked()) m_state->reset.store(true, std::memory_order_release);
@@ -534,9 +533,8 @@ void MotionBlurModule::captureCamera(void* camera, void* player) {
     if (!m_active.load(std::memory_order_acquire) || !camera || !player) return;
     void* client = bedrocktools::core::gamehooks::clientInstance();
     if (!client) return;
-    auto table = *reinterpret_cast<void***>(client);
-    using PlayerFn = void* (*)(void*);
-    if (!table || reinterpret_cast<PlayerFn>(table[bedrocktools::sdk::offsets::VTable::ClientInstanceGetLocalPlayer])(client) != player) return;
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetLocalPlayer);
+    if (!address || reinterpret_cast<void* (*)(void*)>(address)(client) != player) return;
     std::array<float, 4> values{};
     std::memcpy(values.data(), static_cast<std::byte*>(camera) + bedrocktools::sdk::offsets::CameraComponent::mOrientation, sizeof(values));
     glm::quat orientation(values[3], values[0], values[1], values[2]);

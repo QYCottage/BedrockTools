@@ -32,9 +32,10 @@ inline std::uintptr_t symbol(LibraryHandle handle, const char* name) {
     return reinterpret_cast<std::uintptr_t>(dlsym(handle, name));
 }
 
-inline Handle install(void* target, void* detour, void** original) {
+inline Handle install(void* target, void* detour, void** original,
+                      pl::memory::HookPriority priority = pl::memory::HookPriority::Normal) {
     if (!target || !detour) return nullptr;
-    if (pl::memory::hook(target, detour, original) != 0) return nullptr;
+    if (pl::memory::hook(target, detour, original, priority) != 0) return nullptr;
     auto* state = new (std::nothrow) State{target, detour};
     if (state) return state;
     pl::memory::unhook(target, detour);

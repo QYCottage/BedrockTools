@@ -1,7 +1,9 @@
+#include <bedrocktools/sdk/render/HashedString.hpp>
 #include "potionhud.hpp"
 #include "potionhud_assets.hpp"
 
 #include "core/memory/Hooks.hpp"
+#include <bedrocktools/memory/Signatures.hpp>
 #include "core/UiRenderPass.hpp"
 #include "core/RenderState.hpp"
 #include "core/GameHooks.hpp"
@@ -12,7 +14,6 @@
 #include <bedrocktools/sdk/world/MobEffects.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/ModMenuConfig.hpp>
-#include <pl/memory/Vtable.hpp>
 
 #include <algorithm>
 #include <array>
@@ -27,7 +28,6 @@
 
 namespace {
 
-constexpr const char* MinecraftLibrary = "libminecraftpe.so";
 constexpr std::size_t MaxEffects = 64;
 constexpr float VanillaEffectSize = 16.0f;
 constexpr int WarningSeconds = 5;
@@ -100,29 +100,7 @@ public:
     }
 };
 
-class HashedString {
-public:
-    std::uint64_t hash;
-    std::string value;
-    mutable const HashedString* lastMatch;
-
-    explicit HashedString(const char* text)
-        : hash(computeHash(text ? std::string_view(text) : std::string_view())),
-          value(text ? text : ""),
-          lastMatch(nullptr) {}
-
-private:
-    static std::uint64_t computeHash(std::string_view text) {
-        if (text.empty()) return 0;
-        constexpr std::uint64_t offset = 0xCBF29CE484222325ULL;
-        constexpr std::uint64_t prime = 0x100000001B3ULL;
-        std::uint64_t result = offset;
-        for (char character : text) {
-            result = static_cast<std::uint64_t>(static_cast<unsigned char>(character)) ^ (prime * result);
-        }
-        return result;
-    }
-};
+using bedrocktools::sdk::HashedString;
 
 struct RawEffect {
     std::uint32_t id;
@@ -138,14 +116,10 @@ PotionHudModule* moduleInstance = nullptr;
 bool renderPassReady = false;
 bedrocktools::hooks::Handle hudMobEffectsRendererHook = nullptr;
 
-void** getVtable(void* object) {
-    return object ? *reinterpret_cast<void***>(object) : nullptr;
-}
-
 void* getLocalPlayer(void* client) {
-    void** vtable = getVtable(client);
-    if (!vtable || !vtable[bedrocktools::sdk::offsets::VTable::ClientInstanceGetLocalPlayer]) return nullptr;
-    return reinterpret_cast<void* (*)(void*)>(vtable[bedrocktools::sdk::offsets::VTable::ClientInstanceGetLocalPlayer])(client);
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetLocalPlayer);
+    if (!client || !address) return nullptr;
+    return reinterpret_cast<void* (*)(void*)>(address)(client);
 }
 
 MobEffectsComponent* getMobEffects(void* player) {
@@ -182,10 +156,10 @@ bool copyEffects(MobEffectsComponent* component, std::vector<RawEffect>& out) {
 
 RectangleArea getFullClippingRectangle(void* context) {
     RectangleArea result{};
-    void** vtable = getVtable(context);
-    if (!vtable || !vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetFullClippingRectangle]) return result;
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextGetFullClippingRectangle);
+    if (!context || !address) return result;
     using Fn = RectangleArea (*)(void*);
-    return reinterpret_cast<Fn>(vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetFullClippingRectangle])(context);
+    return reinterpret_cast<Fn>(address)(context);
 }
 
 bool validRectangle(const RectangleArea& area) {
@@ -194,29 +168,29 @@ bool validRectangle(const RectangleArea& area) {
 }
 
 TexturePtr getTexture(void* context, const ResourceLocation& location) {
-    void** vtable = getVtable(context);
-    if (!vtable || !vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetTexture]) return {};
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextGetTexture);
+    if (!context || !address) return {};
     using Fn = TexturePtr (*)(void*, const ResourceLocation&, bool);
-    return reinterpret_cast<Fn>(vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextGetTexture])(context, location, false);
+    return reinterpret_cast<Fn>(address)(context, location, false);
 }
 
 void drawImage(void* context, const ClientTexture& texture, const UiVec2& position, const UiVec2& size) {
-    void** vtable = getVtable(context);
-    if (!vtable || !vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextDrawImage]) return;
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextDrawImage);
+    if (!context || !address) return;
     using Fn = void (*)(void*, const ClientTexture&, const UiVec2&, const UiVec2&, const UiVec2&, const UiVec2&, bool);
     static constexpr UiVec2 uv{0.0f, 0.0f};
     static constexpr UiVec2 uvSize{1.0f, 1.0f};
-    reinterpret_cast<Fn>(vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextDrawImage])(
+    reinterpret_cast<Fn>(address)(
         context, texture, position, size, uv, uvSize, false);
 }
 
 void flushImages(void* context) {
-    void** vtable = getVtable(context);
-    if (!vtable || !vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextFlushImages]) return;
+    const auto address = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextFlushImages);
+    if (!context || !address) return;
     using Fn = void (*)(void*, const Color&, float, const HashedString&);
     static const HashedString material("ui_flush");
     static constexpr Color color{1.0f, 1.0f, 1.0f, 1.0f};
-    reinterpret_cast<Fn>(vtable[bedrocktools::sdk::offsets::VTable::MinecraftUIRenderContextFlushImages])(
+    reinterpret_cast<Fn>(address)(
         context, color, 1.0f, material);
 }
 
@@ -407,10 +381,7 @@ void PotionHudModule::onInit() {
     pl::modmenu::registerImage(SaturationImageId, potionhud_assets::SaturationPixels, potionhud_assets::SaturationWidth, potionhud_assets::SaturationHeight);
     pl::modmenu::registerImage(GenericPotionImageId, potionhud_assets::GenericPotionPixels, potionhud_assets::GenericPotionWidth, potionhud_assets::GenericPotionHeight);
 
-    const std::uintptr_t renderer = pl::memory::resolveVtableFunction(
-        "21HudMobEffectsRenderer",
-        bedrocktools::sdk::offsets::VTable::HudMobEffectsRendererRender,
-        MinecraftLibrary);
+    const std::uintptr_t renderer = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::HudMobEffectsRendererRender);
     if (renderer && !hudMobEffectsRendererHook) {
         hudMobEffectsRendererHook = bedrocktools::hooks::install(
             reinterpret_cast<void*>(renderer),

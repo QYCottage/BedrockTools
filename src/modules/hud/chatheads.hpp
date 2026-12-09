@@ -26,6 +26,7 @@ struct ChatHeadsPlayer {
 struct ChatHeadsMessage {
     std::string fullString;
     std::string message;
+    std::string filteredFullString;
 };
 
 class ChatHeadsModule : public Module {

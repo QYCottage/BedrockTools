@@ -6,6 +6,7 @@
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
+#include <bedrocktools/sdk/world/Actor.hpp>
 #include "core/memory/Hooks.hpp"
 
 #include <cmath>
@@ -50,21 +51,13 @@ struct BlockPos {
 static void s_debugTickCallback(void* _this) {
     if (!g_debugMod || !g_debugMod->enabled || !_this) return;
 
-    uintptr_t rotComp = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mActorRotationComponent);
-    uintptr_t svc = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mStateVectorComponent);
+    const auto* player = static_cast<const bedrocktools::sdk::Player*>(_this);
+    const auto rotation = player->rotation();
+    const auto pos = player->position();
+    if (!std::isfinite(rotation.x) || !std::isfinite(rotation.y) ||
+        !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
 
-    float pitch = 0.f, yaw = 0.f;
-    bedrocktools::sdk::Vec3 pos = {0.f, 0.f, 0.f};
-
-    if (rotComp != 0) {
-        pitch = *(float*)(rotComp + 0);
-        yaw   = *(float*)(rotComp + 4);
-    }
-    if (svc != 0) {
-        pos = *(bedrocktools::sdk::Vec3*)svc;
-    }
-
-    g_debugMod->updateData(yaw, pitch, pos);
+    g_debugMod->updateData(rotation.y, rotation.x, pos);
 
     if (s_getBiome) {
         uintptr_t dimension = *(uintptr_t*)((uintptr_t)_this + bedrocktools::sdk::offsets::Actor::mDimension);
@@ -86,8 +79,8 @@ static void s_debugTickCallback(void* _this) {
     }
 }
 
-typedef std::vector<void*> (*GetRuntimeActorList_t)(void* actorManager);
-static GetRuntimeActorList_t s_getRuntimeActorList = nullptr;
+using GetRuntimeActorListFn = std::vector<void*> (*)(const bedrocktools::sdk::Level*);
+static GetRuntimeActorListFn s_getRuntimeActorList = nullptr;
 
 typedef bool (*LevelInitialize_t)(void*              _this,
                                   const std::string* levelName,
@@ -191,13 +184,8 @@ void DebugMenuModule::updateData(float yaw, float pitch, const bedrocktools::sdk
         m_lastPos = pos;
     }
 
-    if (m_level && s_getRuntimeActorList) {
-        void* actorManager = *(void**)((uintptr_t)m_level + bedrocktools::sdk::offsets::Level::mActorManager);
-        if (actorManager) {
-            std::vector<void*> list = s_getRuntimeActorList(actorManager);
-            m_entityCount = (int)list.size();
-        }
-    }
+    m_entityCount = m_level && s_getRuntimeActorList
+        ? static_cast<int>(s_getRuntimeActorList(static_cast<const bedrocktools::sdk::Level*>(m_level)).size()) : 0;
 
     if (m_level && m_timeChanger) {
         m_worldTime = m_timeChanger->getRealTime(m_level);
@@ -211,12 +199,8 @@ void DebugMenuModule::onInit() {
     m_timeChanger = static_cast<TimeChangerModule*>(ModuleRegistry::get().find("bedrocktools.Time Changer"));
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>([](auto& event) { s_debugTickCallback(event.player); });
 
-    if (!s_getRuntimeActorList) {
-        uintptr_t addrActorList = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ActorManagerList);
-        if (addrActorList) {
-            s_getRuntimeActorList = (GetRuntimeActorList_t)addrActorList;
-        }
-    }
+    s_getRuntimeActorList = reinterpret_cast<GetRuntimeActorListFn>(bedrocktools::memory::resolve(
+        bedrocktools::memory::SignatureId::LevelGetRuntimeActorList));
 
     if (!this->m_cursorHooked) {
         uintptr_t addr = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::HudCursor);

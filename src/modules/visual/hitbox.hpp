@@ -35,7 +35,6 @@ private:
     void* m_tessBeginAddr;
     void* m_tessColorAddr;
     void* m_tessVertexAddr;
-    void* m_renderMaterialGroupAddr;
 
     void applyPatch();
 };

@@ -37,5 +37,4 @@ private:
     void* m_tessVertexAddr;
     void* m_renderMeshAddr;
     void* m_renderMesh2Addr;
-    void* m_renderMaterialGroupAddr;
 };

@@ -5,6 +5,7 @@
 #include <bedrocktools/memory/Signatures.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace bedrocktools::sdk {
 
@@ -30,11 +31,33 @@ public:
                                     (value & 0x10000u) != 0, (value & 0x1000000u) != 0};
     }
 
+    std::string_view fullNameView() const {
+        const auto* name = hashedName();
+        if (!name) return {};
+        const auto kind = field<std::uint32_t>(name, offsets::HashedString::mStringKind);
+        if (kind == 0) return field<std::string>(name, offsets::HashedString::mString);
+        if (kind == 1) return field<std::string_view>(name, offsets::HashedString::mString);
+        return {};
+    }
+
     const std::string* fullName() const {
-        auto type = reinterpret_cast<std::uintptr_t>(blockType());
-        if (!type) return nullptr;
-        auto hashed = type + offsets::BlockType::mNameInfo + offsets::NameInfo::mFullName;
-        return reinterpret_cast<const std::string*>(hashed + offsets::HashedString::mString);
+        const auto* name = hashedName();
+        if (!name) return nullptr;
+        if (field<std::uint32_t>(name, offsets::HashedString::mStringKind) == 0) {
+            return &field<std::string>(name, offsets::HashedString::mString);
+        }
+        if (const auto view = fullNameView(); !view.empty()) {
+            thread_local std::string value;
+            value.assign(view);
+            return &value;
+        }
+        return nullptr;
+    }
+
+private:
+    const std::byte* hashedName() const {
+        const auto* type = static_cast<const std::byte*>(blockType());
+        return type ? type + offsets::BlockType::mNameInfo + offsets::NameInfo::mFullName : nullptr;
     }
 };
 

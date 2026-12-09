@@ -374,38 +374,20 @@ static void _transformWorldMatrixFromJson_hook(
     }
 }
 
-static void (*_applyDefaultItemTransforms_orig)(
-    void*, void*, void*, int, void*, int, void*, float, int
+static std::uint8_t (*_applyDefaultItemTransforms_orig)(
+    void*, void*, void*, void*, void*, void*, std::uint32_t, const void*
 ) = nullptr;
 
-static void _applyDefaultItemTransforms_hook(
-    void* self,
-    void* worldMatrix,
-    void* item,
-    int isInHandItem,
-    void* blockType,
-    int blockShape,
-    void* renderObjectCall,
-    float heldItemScale,
-    int posAndRotSetByJson
+static std::uint8_t _applyDefaultItemTransforms_hook(
+    void* self, void* worldMatrix, void* item, void* context, void* blockType,
+    void* renderData, std::uint32_t blockShape, const void* options
 ) {
     auto* state = g_viewModelRenderState;
-    if (state && blockType != nullptr) state->blockItem = true;
+    if (state && blockType) state->blockItem = true;
     captureItemBase();
-
-    if (_applyDefaultItemTransforms_orig) {
-        _applyDefaultItemTransforms_orig(
-            self,
-            worldMatrix,
-            item,
-            isInHandItem,
-            blockType,
-            blockShape,
-            renderObjectCall,
-            heldItemScale,
-            posAndRotSetByJson
-        );
-    }
+    return _applyDefaultItemTransforms_orig
+        ? _applyDefaultItemTransforms_orig(self, worldMatrix, item, context, blockType, renderData, blockShape, options)
+        : 0;
 }
 
 static void (*_renderObject_orig)(void*, void*, void*, void*, int) = nullptr;

@@ -5,7 +5,6 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <utility>
 
 namespace bedrocktools::sdk {
 
@@ -57,11 +56,19 @@ const T& field(const void* object, std::size_t offset) {
     return *reinterpret_cast<const T*>(reinterpret_cast<std::uintptr_t>(object) + offset);
 }
 
-template <class Return, class... Args>
-Return virtualCall(void* instance, std::size_t index, Args&&... args) {
-    auto table = *reinterpret_cast<void***>(instance);
-    auto function = reinterpret_cast<Return(*)(void*, Args...)>(table[index]);
-    return function(instance, std::forward<Args>(args)...);
+inline std::uintptr_t resolveArm64Address(std::uintptr_t address) {
+    if (!address) return 0;
+    std::uint32_t instructions[2];
+    std::memcpy(instructions, reinterpret_cast<const void*>(address), sizeof(instructions));
+    const auto page = instructions[0];
+    const auto add = instructions[1];
+    const auto reg = page & 31u;
+    if ((page & 0x9f000000u) != 0x90000000u || (add & 0xffc00000u) != 0x91000000u ||
+        ((add >> 5) & 31u) != reg || (add & 31u) != reg) return 0;
+    const auto immediate = static_cast<std::int64_t>(((page >> 29) & 3u) | ((page >> 3) & 0x1ffffcu));
+    const auto offset = (immediate >= 0x100000 ? immediate - 0x200000 : immediate) * 4096;
+    return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(address & ~std::uintptr_t{4095}) + offset +
+                                       ((add >> 10) & 4095u));
 }
 
 }

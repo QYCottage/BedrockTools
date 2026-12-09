@@ -160,10 +160,9 @@ GlassInfo classifyGlassName(std::string_view rawName, const void* identity = nul
 GlassInfo classifyGlass(const void* block) {
     if (!block) return {};
     const auto* blockObj = static_cast<const bedrocktools::sdk::Block*>(block);
-    const std::string* fullName = blockObj->fullName();
-    if (!fullName || fullName->size() > 256
-        || (!fullName->empty() && fullName->data() == nullptr)) return {};
-    return classifyGlassName({fullName->data(), fullName->size()}, block);
+    const auto fullName = blockObj->fullNameView();
+    if (fullName.empty() || fullName.size() > 256) return {};
+    return classifyGlassName(fullName, block);
 }
 
 std::string_view shapeIndependentName(const GlassInfo& info) {
@@ -582,9 +581,9 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     if (!native || !block || !bedrocktools::core::terrain::current() || !g_enabled.load(std::memory_order_relaxed))
         return native;
 
-    const auto* name = static_cast<const bedrocktools::sdk::Block*>(block)->fullName();
-    if (!name || name->size() > 256 || !name->starts_with("minecraft:")) return native;
-    const auto info = classifyGlassName(*name, block);
+    const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
+    if (name.size() > 256 || !name.starts_with("minecraft:")) return native;
+    const auto info = classifyGlassName(name, block);
     if (!shapeEnabled(info)) return native;
     const void* graphics = g_blockGraphics(block);
     if (!graphics) return native;

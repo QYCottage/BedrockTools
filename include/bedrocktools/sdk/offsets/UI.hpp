@@ -10,12 +10,12 @@ inline constexpr std::size_t ReservedAreaEntrySize = 0x30;
 }
 
 namespace GuiData {
-inline constexpr std::size_t mGuiMessages = 0x138;
-inline constexpr std::size_t mGuiMessagesEnd = 0x140;
+inline constexpr std::size_t mGuiMessages = 0x168;
+inline constexpr std::size_t mGuiMessagesEnd = 0x170;
 }
 
 namespace GuiMessage {
-inline constexpr std::size_t Size = 0xD8;
+inline constexpr std::size_t Size = 0xE0;
 inline constexpr std::size_t Type = 0x0;
 inline constexpr std::size_t Message = 0x8;
 inline constexpr std::size_t FullString = 0x70;
@@ -54,7 +54,7 @@ inline constexpr std::size_t HoverRendererCursorX = 0x40;
 inline constexpr std::size_t HoverRendererCursorY = 0x44;
 inline constexpr std::size_t MinecraftUIRenderContextClient = 0x8;
 inline constexpr std::size_t MinecraftUIRenderContextScreenContext = 0x10;
-inline constexpr std::size_t ClientInstanceMinecraftGame = 0x1A0;
+inline constexpr std::size_t ClientInstanceMinecraftGame = 0x1B0;
 inline constexpr std::size_t BaseActorRenderContextItemRenderer = 0x58;
 inline constexpr std::size_t BaseActorRenderContextStorageSize = 0x400;
 inline constexpr std::size_t ItemStackStorageSize = 0x800;

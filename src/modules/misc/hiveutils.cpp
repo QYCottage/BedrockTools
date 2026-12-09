@@ -57,7 +57,6 @@ int sDeathCount = 0;
 
 constexpr int kTextPacketId = 0x09;
 constexpr int kCommandRequestPacketId = 0x4D;
-constexpr int kModalFormRequestPacketId = 0x64;
 constexpr int kModalFormResponsePacketId = 0x65;
 
 std::string trim(std::string value) {
@@ -714,17 +713,8 @@ std::vector<pl::modmenu::ConfigOptionV2> mapOptions(
 }
 
 void installModalHook() {
-    ensurePacketFunctions();
-    if (!sCreatePacket) return;
-    std::shared_ptr<void> packet = sCreatePacket(kModalFormRequestPacketId);
-    if (!packet) return;
-    auto* base = reinterpret_cast<std::byte*>(packet.get());
-    void* dispatcher = *reinterpret_cast<void**>(base + sdk::offsets::Packet::mHandlerDispatcher);
-    if (!dispatcher) return;
-    void** vtable = *reinterpret_cast<void***>(dispatcher);
-    if (!vtable) return;
-    void* target = vtable[sdk::offsets::PacketHandlerDispatcher::HandlePacketVtableIndex];
-    if (target) hooks::install(target, reinterpret_cast<void*>(modalReceiveDetour), reinterpret_cast<void**>(&sModalOriginal));
+    const auto target = memory::resolve(memory::SignatureId::ModalFormRequestPacketHandle);
+    if (target) hooks::install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(modalReceiveDetour), reinterpret_cast<void**>(&sModalOriginal));
 }
 
 }

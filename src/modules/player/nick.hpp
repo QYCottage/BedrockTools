@@ -21,11 +21,11 @@ public:
     bool m_obfuscated = false;
     uint32_t m_textColor = 0xFFFFFFFF;
 
+    static std::string activeOriginalName();
     std::string m_originalName;
     std::string m_originalNametag;
     std::string m_backupNametag;
     
 private:
     bool m_tickHooked = false;
-    bool m_drawTextHooked = false;
 };

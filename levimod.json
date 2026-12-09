@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "id": "bedrocktools",
-  "version": "1.5.14",
+  "version": "1.5.15",
   "minecraft_versions": [
-    "1.26.6X.X"
+    "1.26.7x.X"
   ],
   "info": {
     "name": "BedrockTools",

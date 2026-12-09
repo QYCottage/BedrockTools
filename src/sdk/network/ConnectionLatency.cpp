@@ -14,7 +14,6 @@ namespace {
 
 using PeerHandle = std::shared_ptr<void>;
 using OutgoingFn = bool (*)(void*, const void*, PeerHandle&&);
-using RakNetUpdateFn = void (*)(RakNetNetworkPeer*);
 using WebRTCUpdateFn = void (*)(WebRTCNetworkPeer*);
 
 struct ConnectionSample {
@@ -25,10 +24,8 @@ struct ConnectionSample {
 };
 
 OutgoingFn originalOutgoing = nullptr;
-RakNetUpdateFn originalRakNetUpdate = nullptr;
 WebRTCUpdateFn originalWebRTCUpdate = nullptr;
 hooks::Handle outgoingHook = nullptr;
-hooks::Handle rakNetHook = nullptr;
 hooks::Handle webRTCHook = nullptr;
 std::shared_ptr<ConnectionSample> current;
 std::atomic_bool sampling{false};
@@ -46,17 +43,11 @@ bool outgoingDetour(void* networkSystem, const void* id, PeerHandle&& peer) {
     return accepted;
 }
 
-template <class Peer>
-void recordPing(const Peer* peer) {
+void recordPing(const WebRTCNetworkPeer* peer) {
     if (!sampling.load(std::memory_order_relaxed)) return;
     const auto sample = std::atomic_load_explicit(&current, std::memory_order_acquire);
     if (!sample || sample->identity != peer || sample->peer.expired()) return;
     sample->ms.store(peer->currentPing(), std::memory_order_relaxed);
-}
-
-void rakNetUpdateDetour(RakNetNetworkPeer* peer) {
-    originalRakNetUpdate(peer);
-    recordPing(peer);
 }
 
 void webRTCUpdateDetour(WebRTCNetworkPeer* peer) {
@@ -79,7 +70,6 @@ void install(memory::SignatureId id, Fn detour, Fn& original, hooks::Handle& han
 void initialize() {
     install(memory::SignatureId::NetworkSystemOnNewOutgoingConnection, outgoingDetour, originalOutgoing, outgoingHook);
     if (!outgoingHook) return;
-    install(memory::SignatureId::RaknetUpdate, rakNetUpdateDetour, originalRakNetUpdate, rakNetHook);
     install(memory::SignatureId::WebRTCNetworkPeerUpdate, webRTCUpdateDetour, originalWebRTCUpdate, webRTCHook);
 }
 

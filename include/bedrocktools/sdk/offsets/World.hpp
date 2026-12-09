@@ -6,21 +6,21 @@
 namespace bedrocktools::sdk::offsets {
 
 namespace Player {
-inline constexpr std::size_t mName = 0xB28;
-inline constexpr std::size_t mSkin = 0xA18;
+inline constexpr std::size_t mName = 0xB40;
+inline constexpr std::size_t mSkin = 0xA30;
 }
 
 namespace Actor {
 inline constexpr std::size_t mEntityContext = 0x8;
 inline constexpr std::size_t mEntityData = 0x140;
-inline constexpr std::size_t mStateVectorComponent = 0x228;
-inline constexpr std::size_t mActorRotationComponent = 0x238;
+inline constexpr std::size_t mStateVectorComponent = 0x230;
+inline constexpr std::size_t mActorRotationComponent = 0x240;
 inline constexpr std::size_t mLevel = 0x1F0;
 inline constexpr std::size_t mDimension = 0x1E0;
 inline constexpr std::size_t mHurtTime = 0x1B4;
-inline constexpr std::size_t mCategories = 0x220;
+inline constexpr std::size_t mCategories = 0x228;
 inline constexpr std::size_t mNameTagHash = 0x1A0;
-inline constexpr std::size_t mFilteredNameTag = 0x2E0;
+inline constexpr std::size_t mFilteredNameTag = 0x2F0;
 }
 
 namespace ActorDataIds {
@@ -55,8 +55,8 @@ inline constexpr std::size_t mAABB = 0;
 }
 
 namespace Level {
-inline constexpr std::size_t mActorManager = 0x478;
-inline constexpr std::size_t mHitResultWrapper = 0x1D0;
+inline constexpr std::size_t mActorManager = 0x470;
+inline constexpr std::size_t mHitResultWrapper = 0x1C8;
 }
 
 namespace GameMode {
@@ -66,24 +66,17 @@ inline constexpr std::size_t mDestroyProgress = 0x24;
 namespace BlockSource {
 inline constexpr std::size_t mMinHeight = 0x42;
 inline constexpr std::size_t mMaxHeight = 0x40;
-inline constexpr std::size_t GetChunkVtableIndex = 41;
 }
 
 namespace LevelChunk {
 inline constexpr std::size_t mMin = 0x38;
 inline constexpr std::size_t mPosition = 0x50;
-inline constexpr std::size_t mSubChunks = 0x180;
+inline constexpr std::size_t mSubChunks = 0x1C8;
 }
 
 namespace SubChunk {
 inline constexpr std::size_t Size = 0x68;
 inline constexpr std::size_t mBlocksReadPtr = 0x30;
-}
-
-namespace SubChunkStorage {
-inline constexpr std::size_t PackedWordsVtableIndex = 20;
-inline constexpr std::size_t BitsPerElementVtableIndex = 21;
-inline constexpr std::size_t PaletteVtableIndex = 22;
 }
 
 namespace HitResult {

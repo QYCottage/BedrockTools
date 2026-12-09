@@ -5,6 +5,7 @@
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/offsets/UI.hpp>
+#include <bedrocktools/sdk/Memory.hpp>
 #include <EGL/egl.h>
 #include <array>
 #include <atomic>
@@ -27,7 +28,7 @@ using NormalTickFn = void(*)(void*);
 using StartDestroyBlockFn = bool(*)(void*, const void*, std::uint8_t, bool*);
 using StopDestroyBlockFn = void(*)(void*, const void*);
 using StartBuildBlockFn = void(*)(void*, const void*, std::uint8_t, std::uint32_t);
-using UseItemFn = bool(*)(void*, void*, std::uint32_t);
+using UseItemFn = InteractionResultValue(*)(void*, void*, std::uint32_t);
 using UseItemAsAttackFn = bool(*)(void*, void*, const void*, std::uint32_t);
 using UseItemOnFn = InteractionResultValue(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
 using InteractFn = bool(*)(void*, void*, const void*, std::uint32_t);
@@ -117,11 +118,10 @@ bool itemStackHasItem(const void* itemStack) {
 
 AttackKind attackKindFor(void* gameMode) {
     if (!gameMode) return AttackKind::GameMode;
-    const auto survivalAttack = bedrocktools::memory::resolve(SignatureId::SurvivalModeAttack);
-    if (!survivalAttack) return AttackKind::GameMode;
-    auto** vtable = *reinterpret_cast<void***>(gameMode);
-    if (!vtable) return AttackKind::GameMode;
-    return reinterpret_cast<std::uintptr_t>(vtable[16]) == survivalAttack ? AttackKind::SurvivalMode : AttackKind::GameMode;
+    const auto code = bedrocktools::memory::resolve(SignatureId::SurvivalModeType);
+    const auto type = bedrocktools::sdk::resolveArm64Address(code);
+    return type && *reinterpret_cast<const std::uintptr_t*>(gameMode) == type
+        ? AttackKind::SurvivalMode : AttackKind::GameMode;
 }
 
 std::string versionDetour(void* self) {
@@ -172,17 +172,17 @@ void survivalModeStartBuildBlockDetour(void* gameMode, const void* position, std
     scope.publish(GameModeAction::StartBuildBlock);
 }
 
-bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+InteractionResultValue gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
-    const bool result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : false;
-    scope.publish(GameModeAction::UseItem, true, result);
+    const auto result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : InteractionResultValue{};
+    scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
 
-bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
+InteractionResultValue survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
-    const bool result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : false;
-    scope.publish(GameModeAction::UseItem, true, result);
+    const auto result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : InteractionResultValue{};
+    scope.publish(GameModeAction::UseItem, true, interactionSucceeded(result));
     return result;
 }
 

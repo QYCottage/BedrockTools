@@ -6,14 +6,6 @@
 
 namespace bedrocktools::sdk {
 
-class RakNetNetworkPeer {
-public:
-    int currentPing() const {
-        const int current = field<int>(this, offsets::RakNetNetworkPeer::mCurrentPing);
-        return current >= 0 ? current : field<int>(this, offsets::RakNetNetworkPeer::mAveragePing);
-    }
-};
-
 class WebRTCNetworkPeer {
 public:
     int currentPing() const {

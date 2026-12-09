@@ -45,6 +45,7 @@ public:
 private:
     std::mutex m_mutex;
     std::vector<TablistPlayerInfo> m_players;
+    std::unordered_map<std::string, TablistHeadPixels> m_pendingHeads;
     std::unordered_map<std::string, TablistHeadPixels> m_uploadedHeads;
     int m_refreshTicks = 20;
     static TablistModule* s_instance;

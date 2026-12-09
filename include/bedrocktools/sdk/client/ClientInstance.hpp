@@ -18,8 +18,8 @@ public:
         return api::compatible(runtime) && runtime->clientInstance ? runtime->clientInstance() : nullptr;
     }
 
-    BlockSource* region() { return virtualCall<BlockSource*>(this, offsets::VTable::ClientInstance_getRegion); }
-    void* minecraftGame() { return virtualCall<void*>(this, offsets::VTable::ClientInstanceGetMinecraftGame); }
+    BlockSource* region() { const auto target = function<BlockSource* (*)(ClientInstance*)>(memory::SignatureId::ClientInstanceGetRegion); return target ? target(this) : nullptr; }
+    void* minecraftGame() { const auto target = function<void* (*)(ClientInstance*)>(memory::SignatureId::ClientInstanceGetMinecraftGame); return target ? target(this) : nullptr; }
     LevelRenderer* levelRenderer() { return field<LevelRenderer*>(this, offsets::ClientInstance::mLevelRenderer); }
 
     Player* localPlayer(const api::ApiV1* runtime = nullptr) {

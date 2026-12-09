@@ -1,4 +1,7 @@
 #include "chatheads.hpp"
+#include "core/SkinAccess.hpp"
+#include "modules/player/nick.hpp"
+#include <bedrocktools/sdk/world/Actor.hpp>
 
 #include "core/memory/Hooks.hpp"
 #include "modules/ModuleRegistry.hpp"
@@ -59,7 +62,7 @@ using DrawTextFn = void (*)(void *, Font &, const RectangleArea &,
                             TextAlignment, const TextMeasureData &,
                             const CaretMeasureData &);
 using GuiDataAddMessageFn = void (*)(void *, void *, std::int32_t);
-using GetRuntimeActorListFn = std::vector<void *> (*)(void *);
+using GetRuntimeActorListFn = std::vector<void *> (*)(const bedrocktools::sdk::Level*);
 using ActorIsPlayerFn = bool (*)(void *);
 using ActorGetNameTagFn = std::string (*)(void *);
 
@@ -109,19 +112,9 @@ std::string cleanPlayerName(const std::string &input) {
   return output;
 }
 
-bool extractChatHead(const void *image, ChatHeadPixels &output) {
-  if (!image)
-    return false;
-
-  const auto imageAddress = reinterpret_cast<std::uintptr_t>(image);
-  const auto width = *reinterpret_cast<const std::uint32_t *>(
-      imageAddress + bedrocktools::sdk::offsets::SkinImage::mWidth);
-  const auto height = *reinterpret_cast<const std::uint32_t *>(
-      imageAddress + bedrocktools::sdk::offsets::SkinImage::mHeight);
-  const auto *pixels = *reinterpret_cast<const std::uint8_t *const *>(
-      imageAddress + bedrocktools::sdk::offsets::Image::mBytesOffset);
-
-  if (!pixels || width < 64 || width > 256 || width % 64 != 0 || height < 32 ||
+bool extractChatHead(const bedrocktools::core::skin::ImageView& image, ChatHeadPixels &output) {
+  const auto [pixels, width, height] = image;
+  if (!pixels || width < 64 || width > 256 || width % 64 != 0 || height < width / 2 ||
       height > 256 || height % 32 != 0) {
     return false;
   }
@@ -178,30 +171,6 @@ bool extractChatHead(const void *image, ChatHeadPixels &output) {
   copyLayer(8 * scale, false);
   copyLayer(40 * scale, true);
   return true;
-}
-
-const void *getSkinImageFromActor(void *actor) {
-  if (!actor)
-    return nullptr;
-
-  auto *skinRef =
-      *reinterpret_cast<void **>(reinterpret_cast<std::byte *>(actor) +
-                                 bedrocktools::sdk::offsets::Player::mSkin);
-  if (!skinRef)
-    return nullptr;
-
-  auto *threadOwner = *reinterpret_cast<void **>(
-      reinterpret_cast<std::byte *>(skinRef) +
-      bedrocktools::sdk::offsets::SerializedSkinRef::mSkinImpl);
-  if (!threadOwner)
-    return nullptr;
-
-  const auto skinImplementation =
-      reinterpret_cast<std::uintptr_t>(threadOwner) +
-      bedrocktools::sdk::offsets::ThreadOwner::mObject;
-  return reinterpret_cast<const void *>(
-      skinImplementation +
-      bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinImage);
 }
 
 void appendNameAlias(std::vector<std::string> &aliases,
@@ -292,11 +261,7 @@ float getGuiScale(void *renderContext) {
   if (!client)
     return 1.0f;
 
-  auto **vtable = *reinterpret_cast<void ***>(client);
-  if (!vtable)
-    return 1.0f;
-  const auto target =
-      vtable[bedrocktools::sdk::offsets::VTable::ClientInstanceGetGuiScale];
+  const auto target = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ClientInstanceGetGuiScale);
   if (!target)
     return 1.0f;
 
@@ -305,6 +270,7 @@ float getGuiScale(void *renderContext) {
 }
 
 bool isCurrentChatText(void *renderContext, const std::string &cleanText) {
+  if (g_chatHeads && g_chatHeads->isRecentChatText(cleanText)) return true;
   if (!renderContext || cleanText.empty()) {
     return g_chatHeads && g_chatHeads->isRecentChatText(cleanText);
   }
@@ -351,6 +317,9 @@ bool isCurrentChatText(void *renderContext, const std::string &cleanText) {
         entry + bedrocktools::sdk::offsets::GuiMessage::Message);
     if (matches(fullString) || matches(message))
       return true;
+    if (*reinterpret_cast<const std::uint8_t *>(entry + bedrocktools::sdk::offsets::GuiMessage::FilteredFullStringPresent) &&
+        matches(*reinterpret_cast<const std::string *>(entry + bedrocktools::sdk::offsets::GuiMessage::FilteredFullString)))
+      return true;
   }
 
   return g_chatHeads && g_chatHeads->isRecentChatText(cleanText);
@@ -382,11 +351,7 @@ void drawNativeHead(void *renderContext, const ChatHeadPixels &pixels, float x,
   if (!renderContext || size <= 0.0f || alpha <= 0.01f)
     return;
 
-  auto **vtable = *reinterpret_cast<void ***>(renderContext);
-  if (!vtable)
-    return;
-  const auto target = vtable[bedrocktools::sdk::offsets::VTable::
-                                 MinecraftUIRenderContextFillRectangle];
+  const auto target = bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::MinecraftUIRenderContextFillRectangle);
   if (!target)
     return;
 
@@ -533,7 +498,7 @@ ChatHeadsModule::~ChatHeadsModule() {
 void ChatHeadsModule::onInit() {
   g_getRuntimeActorList =
       reinterpret_cast<GetRuntimeActorListFn>(bedrocktools::memory::resolve(
-          bedrocktools::memory::SignatureId::ActorManagerList));
+          bedrocktools::memory::SignatureId::LevelGetRuntimeActorList));
   g_actorIsPlayer =
       reinterpret_cast<ActorIsPlayerFn>(bedrocktools::memory::resolve(
           bedrocktools::memory::SignatureId::ActorIsPlayer));
@@ -588,11 +553,10 @@ void ChatHeadsModule::onEnable() {
     g_guiDataAddMessageHook = bedrocktools::hooks::install(
         reinterpret_cast<void *>(addMessage),
         reinterpret_cast<void *>(guiDataAddMessageHook),
-        reinterpret_cast<void **>(&g_guiDataAddMessageOriginal));
+        reinterpret_cast<void **>(&g_guiDataAddMessageOriginal), pl::memory::HookPriority::Low);
   }
 
-  m_hooksInstalled = g_playerListReadHook && g_drawDebugTextHook &&
-      g_drawTextHook && g_guiDataAddMessageHook;
+  m_hooksInstalled = g_drawDebugTextHook || g_drawTextHook;
   if (!m_hooksInstalled) {
     if (g_guiDataAddMessageHook) bedrocktools::hooks::remove(g_guiDataAddMessageHook);
     if (g_drawTextHook) bedrocktools::hooks::remove(g_drawTextHook);
@@ -701,19 +665,12 @@ void ChatHeadsModule::capturePlayerListPacket(const void *packet) {
 
     if (const auto threadOwner = *reinterpret_cast<const std::uintptr_t *>(
             entry + bedrocktools::sdk::offsets::PlayerListEntry::mSkin)) {
-      const auto skinImplementation =
-          threadOwner + bedrocktools::sdk::offsets::ThreadOwner::mObject;
-      const auto *image = reinterpret_cast<const void *>(
-          skinImplementation +
-          bedrocktools::sdk::offsets::SerializedSkinImpl::mSkinImage);
-      player.hasHead = extractChatHead(image, player.pixels);
+      player.hasHead = extractChatHead(
+          bedrocktools::core::skin::fromImplementation(reinterpret_cast<const void*>(threadOwner)), player.pixels);
     }
 
     captured.push_back(std::move(player));
   }
-
-  if (count > 1)
-    clearCache();
 
   std::lock_guard<std::mutex> lock(m_cacheMutex);
   for (auto &capturedPlayer : captured) {
@@ -768,11 +725,17 @@ void ChatHeadsModule::captureGuiMessage(const void *guiMessage) {
     return;
   }
 
-  ChatHeadsMessage captured{fullString, message};
+  std::string filtered;
+  if (*reinterpret_cast<const std::uint8_t *>(address + bedrocktools::sdk::offsets::GuiMessage::FilteredFullStringPresent)) {
+    const auto &value = *reinterpret_cast<const std::string *>(address + bedrocktools::sdk::offsets::GuiMessage::FilteredFullString);
+    if (value.size() <= MaxMessageLength) filtered = value;
+  }
+  ChatHeadsMessage captured{fullString, message, std::move(filtered)};
   std::lock_guard<std::mutex> lock(m_messageMutex);
   if (!m_messages.empty() &&
       m_messages.back().fullString == captured.fullString &&
-      m_messages.back().message == captured.message) {
+      m_messages.back().message == captured.message &&
+      m_messages.back().filteredFullString == captured.filteredFullString) {
     return;
   }
   m_messages.push_back(std::move(captured));
@@ -795,7 +758,7 @@ bool ChatHeadsModule::isRecentChatText(const std::string &cleanText) {
 
   std::lock_guard<std::mutex> lock(m_messageMutex);
   for (auto entry = m_messages.rbegin(); entry != m_messages.rend(); ++entry) {
-    if (matches(entry->fullString) || matches(entry->message))
+    if (matches(entry->fullString) || matches(entry->message) || matches(entry->filteredFullString))
       return true;
   }
   return false;
@@ -808,17 +771,9 @@ void ChatHeadsModule::refreshPlayersFromWorld(void *localPlayer) {
     return;
   m_refreshTicks = 0;
 
-  std::vector<void *> actors;
-  const auto level =
-      *reinterpret_cast<void **>(reinterpret_cast<std::byte *>(localPlayer) +
-                                 bedrocktools::sdk::offsets::Actor::mLevel);
-  if (level && g_getRuntimeActorList) {
-    const auto actorManager = *reinterpret_cast<void **>(
-        reinterpret_cast<std::byte *>(level) +
-        bedrocktools::sdk::offsets::Level::mActorManager);
-    if (actorManager)
-      actors = g_getRuntimeActorList(actorManager);
-  }
+  const auto* level = static_cast<const bedrocktools::sdk::Player*>(localPlayer)->level();
+  const auto actors = level && g_getRuntimeActorList
+      ? g_getRuntimeActorList(level) : std::vector<void*>{};
 
   struct CapturedPlayer {
     std::vector<std::string> aliases;
@@ -837,10 +792,11 @@ void ChatHeadsModule::refreshPlayersFromWorld(void *localPlayer) {
 
     CapturedPlayer player;
     player.aliases = getActorNames(actor);
+    if (actor == localPlayer) appendNameAlias(player.aliases, NickModule::activeOriginalName());
     if (player.aliases.empty())
       return;
 
-    if (!extractChatHead(getSkinImageFromActor(actor), player.pixels))
+    if (!extractChatHead(bedrocktools::core::skin::fromPlayer(actor), player.pixels))
       return;
     captured.push_back(std::move(player));
   };
@@ -928,8 +884,7 @@ bool ChatHeadsModule::queueHeadForText(void *renderContext,
   {
     std::lock_guard<std::mutex> lock(m_cacheMutex);
     for (const auto &player : m_cache) {
-      if (player.imageId.empty() &&
-          (!useNativeRenderer || !player.needsTexture))
+      if (player.imageId.empty() && !player.needsTexture)
         continue;
 
       std::size_t position = std::string::npos;
@@ -953,13 +908,10 @@ bool ChatHeadsModule::queueHeadForText(void *renderContext,
   if (!foundHead)
     return false;
 
-  if (useNativeRenderer) {
+  if (useNativeRenderer || imageId.empty()) {
     drawNativeHead(renderContext, pixels, x, y, m_headSize, alpha);
     return true;
   }
-  if (imageId.empty())
-    return false;
-
   const float scale = getGuiScale(renderContext);
   HeadDrawRequest request;
   request.imageId = std::move(imageId);
