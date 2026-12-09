@@ -35,7 +35,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Installation
 
 1. Install LeviLauncher.
-2. Download the latest `BedrockTools.levipack` release.
+2. Download the latest `BedrockTools.mcmod` release.
 3. Import the package from LeviLauncher's mod manager and enable it.
 4. Launch Minecraft through LeviLauncher.
 
@@ -51,10 +51,10 @@ Build for Android ARM64:
 
 ```sh
 xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c --ndk_sdkver=28 --ndk_stdcxx=c++_shared
-xmake -y
+xmake -r -y
 ```
 
-The release build produces `libBedrockTools.so` and `BedrockTools.levipack` in the xmake target directory.
+The release build produces `libBedrockTools.so` and `BedrockTools.mcmod` in the xmake target directory. The package includes a root `manifest.json` generated from `include/bedrocktools/Version.hpp`.
 
 Example event subscription from another native mod:
 

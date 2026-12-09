@@ -27,6 +27,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: BedrockTools-levipack
-          path: build/android/arm64-v8a/release/BedrockTools.levipack
+          name: BedrockTools-mcmod
+          path: build/android/arm64-v8a/release/BedrockTools.mcmod
           if-no-files-found: error

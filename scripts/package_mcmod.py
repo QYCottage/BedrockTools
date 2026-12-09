@@ -4,6 +4,7 @@ import re
 import sys
 import zipfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 VALUE_PATTERN = re.compile(r'^\s*inline\s+constexpr\s+std::string_view\s+(Name|Author|Description|Version)\s*=\s*"((?:\\.|[^"\\])*)";\s*$')
 REQUIRED_VALUES = ("Name", "Author", "Description", "Version")
@@ -22,12 +23,16 @@ def parse_version(path: Path) -> dict[str, str]:
 
 
 def build_manifest(values: dict[str, str]) -> dict[str, object]:
+    name = values["Name"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError(f"Invalid mod folder name: {name}")
     return {
         "type": "preload-native",
-        "name": values["Name"],
+        "name": name,
         "author": values["Author"],
         "description": values["Description"],
         "version": values["Version"],
+        "minecraft_versions": ["1.26.7x.x"],
         "entry": "libBedrockTools.so",
         "icon": "icon.png",
         "overwrite_files": ["icon.png", "resources/minecraft.ttf"],
@@ -36,41 +41,38 @@ def build_manifest(values: dict[str, str]) -> dict[str, object]:
 
 
 def write_package(library: Path, icon: Path, font: Path, version_header: Path, output: Path) -> None:
-    if not library.is_file():
-        raise FileNotFoundError(f"Library not found: {library}")
-    if not icon.is_file():
-        raise FileNotFoundError(f"Icon not found: {icon}")
-    if not font.is_file():
-        raise FileNotFoundError(f"Font not found: {font}")
-    if not version_header.is_file():
-        raise FileNotFoundError(f"Version header not found: {version_header}")
+    files = {
+        "libBedrockTools.so": library,
+        "icon.png": icon,
+        "resources/minecraft.ttf": font,
+    }
+    for path in (*files.values(), version_header):
+        if not path.is_file():
+            raise FileNotFoundError(f"Package input not found: {path}")
 
     manifest = build_manifest(parse_version(version_header))
+    manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
-    if output.exists():
-        output.unlink()
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        temporary = Path(temp_dir) / output.name
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            archive.writestr("manifest.json", manifest_text)
+            for name, path in files.items():
+                archive.write(path, name)
 
-    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        archive.writestr("manifest.json", manifest_bytes)
-        archive.write(library, "libBedrockTools.so")
-        archive.write(icon, "icon.png")
-        archive.write(font, "resources/minecraft.ttf")
+        with zipfile.ZipFile(temporary) as archive:
+            if set(archive.namelist()) != {"manifest.json", *files}:
+                raise RuntimeError("Unexpected package entries")
+            if json.loads(archive.read("manifest.json")) != manifest:
+                raise RuntimeError("Manifest verification failed")
+            for name, path in files.items():
+                if archive.getinfo(name).file_size != path.stat().st_size:
+                    raise RuntimeError(f"Package verification failed for {name}")
+            invalid = archive.testzip()
+            if invalid is not None:
+                raise RuntimeError(f"Package verification failed for {invalid}")
 
-    with zipfile.ZipFile(output, "r") as archive:
-        names = set(archive.namelist())
-        expected = {"manifest.json", "libBedrockTools.so", "icon.png", "resources/minecraft.ttf"}
-        if names != expected:
-            raise RuntimeError(f"Unexpected package entries: {sorted(names)}")
-        parsed = json.loads(archive.read("manifest.json"))
-        if parsed != manifest:
-            raise RuntimeError("Manifest verification failed")
-        if archive.getinfo("libBedrockTools.so").file_size != library.stat().st_size:
-            raise RuntimeError("Library verification failed")
-        if archive.getinfo("icon.png").file_size != icon.stat().st_size:
-            raise RuntimeError("Icon verification failed")
-        if archive.getinfo("resources/minecraft.ttf").file_size != font.stat().st_size:
-            raise RuntimeError("Font verification failed")
+        temporary.replace(output)
 
 
 def main() -> int:
