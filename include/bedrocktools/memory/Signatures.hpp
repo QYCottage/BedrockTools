@@ -238,6 +238,8 @@ enum class SignatureId : std::uint16_t {
     StateVariantItemAnimationFrame,
     LevelGetRuntimeActorList,
     BlockIsSolidBlocking,
+    ClientInstanceVtableAddress,
+    RenderChunkGeometryBuild,
     Count
 };
 

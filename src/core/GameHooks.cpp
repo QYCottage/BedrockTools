@@ -5,6 +5,7 @@
 #include "core/TerrainBuild.hpp"
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/offsets/Core.hpp>
 #include <bedrocktools/sdk/offsets/UI.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <EGL/egl.h>
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <link.h>
 #include <mutex>
 #include <string>
 
@@ -33,7 +35,7 @@ using UseItemAsAttackFn = bool(*)(void*, void*, const void*, std::uint32_t);
 using UseItemOnFn = ItemUseOnResult(*)(void*, void*, const void*, std::uint8_t, const void*, std::uint32_t, const void*, bool);
 using InteractFn = bool(*)(void*, void*, const void*, std::uint32_t);
 using AttackFn = bool(*)(void*, void*, bool, const void*);
-using ClientInstanceUpdateFn = void*(*)(void*, bool);
+using ClientInstanceUpdateFn = bool(*)(void*, bool, bool);
 using ContainerSlotSelectedFn = std::uint32_t(*)(void*, const std::string&, int);
 using ScreenFn = void*(*)(void*, void*, void*, void*, void*, void*, void*, void*);
 using EglSwapBuffersFn = EGLBoolean(*)(EGLDisplay, EGLSurface);
@@ -55,6 +57,7 @@ InteractFn gameModeInteractOriginal = nullptr;
 InteractFn survivalModeInteractOriginal = nullptr;
 AttackFn gameModeAttackOriginal = nullptr;
 ClientInstanceUpdateFn clientUpdateOriginal = nullptr;
+ClientInstanceUpdateFn* clientUpdateSlot = nullptr;
 ContainerSlotSelectedFn containerSlotSelectedOriginal = nullptr;
 ScreenFn containerOpenOriginal = nullptr;
 ScreenFn containerCloseOriginal = nullptr;
@@ -239,13 +242,65 @@ bool gameModeAttackDetour(void* gameMode, void* target, bool playPredictiveSound
     return gameModeAttackOriginal ? gameModeAttackOriginal(gameMode, target, playPredictiveSound, hitPosition) : false;
 }
 
-void* clientUpdateDetour(void* clientInstance, bool value) {
+bool clientUpdateDetour(void* clientInstance, bool first, bool second) {
     if (clientInstance) currentClientInstance.store(clientInstance, std::memory_order_release);
-    void* result = clientUpdateOriginal ? clientUpdateOriginal(clientInstance, value) : nullptr;
+    const bool result = clientUpdateOriginal(clientInstance, first, second);
     ClientInstanceUpdateEvent event{reinterpret_cast<bedrocktools::sdk::ClientInstance*>(clientInstance)};
     bus().publish(event);
     terrain::flushRebuild(event.clientInstance);
     return result;
+}
+
+bool replaceClientUpdateSlot(ClientInstanceUpdateFn* slot, ClientInstanceUpdateFn expected,
+                             ClientInstanceUpdateFn replacement) {
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(slot);
+    const auto page = address - address % static_cast<std::uintptr_t>(pageSize);
+    auto* mapping = reinterpret_cast<void*>(page);
+    if (mprotect(mapping, pageSize, PROT_READ | PROT_WRITE) != 0) return false;
+    const bool changed = __atomic_compare_exchange_n(slot, &expected, replacement, false,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (mprotect(mapping, pageSize, PROT_READ) == 0) return changed;
+    if (changed) {
+        __atomic_compare_exchange_n(slot, &replacement, expected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    mprotect(mapping, pageSize, PROT_READ);
+    return false;
+}
+
+bool hookClientUpdate() {
+    if (clientUpdateSlot) return true;
+    const auto vtable = sdk::resolveArm64Address(memory::resolve(SignatureId::ClientInstanceVtableAddress));
+    const auto address = memory::resolve(SignatureId::ClientInstanceUpdate);
+    if (!vtable || !address) return false;
+    const auto slotAddress = vtable + sdk::offsets::ClientInstance::UpdateSlot * sizeof(ClientInstanceUpdateFn);
+    Dl_info game{};
+    if (!dladdr(reinterpret_cast<const void*>(address), &game)) return false;
+    std::array binding{reinterpret_cast<std::uintptr_t>(game.dli_fbase), slotAddress};
+    const bool inRelro = dl_iterate_phdr([](dl_phdr_info* info, std::size_t, void* data) {
+        const auto& [base, slot] = *static_cast<const decltype(binding)*>(data);
+        if (info->dlpi_addr != base) return 0;
+        for (std::size_t index = 0; index < info->dlpi_phnum; ++index) {
+            const auto& header = info->dlpi_phdr[index];
+            const auto start = base + header.p_vaddr;
+            if (header.p_type == PT_GNU_RELRO && header.p_memsz >= sizeof(ClientInstanceUpdateFn) &&
+                slot >= start && slot - start <= header.p_memsz - sizeof(ClientInstanceUpdateFn)) return 1;
+        }
+        return 0;
+    }, &binding) != 0;
+    if (!inRelro || slotAddress % alignof(ClientInstanceUpdateFn)) return false;
+    auto* slot = reinterpret_cast<ClientInstanceUpdateFn*>(slotAddress);
+    clientUpdateOriginal = reinterpret_cast<ClientInstanceUpdateFn>(address);
+    if (!replaceClientUpdateSlot(slot, clientUpdateOriginal, clientUpdateDetour)) return false;
+    clientUpdateSlot = slot;
+    return true;
+}
+
+void unhookClientUpdate() {
+    if (clientUpdateSlot && replaceClientUpdateSlot(clientUpdateSlot, clientUpdateDetour, clientUpdateOriginal)) {
+        clientUpdateSlot = nullptr;
+    }
 }
 
 std::uint32_t containerSlotSelectedDetour(void* controller, const std::string& collectionName, int index) {
@@ -309,8 +364,14 @@ bool hookEgl() {
 bool install() {
     std::lock_guard lock(installMutex);
     if (installed) return true;
+    if (!tickOriginal && !hookSignature(SignatureId::NormalTick, reinterpret_cast<void*>(tickDetour), &tickOriginal)) {
+        return false;
+    }
+    if (!hookClientUpdate() &&
+        !hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal)) {
+        return false;
+    }
     hookSignature(SignatureId::VersionString, reinterpret_cast<void*>(versionDetour), &versionOriginal);
-    hookSignature(SignatureId::NormalTick, reinterpret_cast<void*>(tickDetour), &tickOriginal);
     hookSignature(SignatureId::GameModeStartDestroyBlock, reinterpret_cast<void*>(gameModeStartDestroyBlockDetour), &gameModeStartDestroyBlockOriginal);
     hookSignature(SignatureId::SurvivalModeStartDestroyBlock, reinterpret_cast<void*>(survivalModeStartDestroyBlockDetour), &survivalModeStartDestroyBlockOriginal);
     hookSignature(SignatureId::GameModeStopDestroyBlock, reinterpret_cast<void*>(gameModeStopDestroyBlockDetour), &gameModeStopDestroyBlockOriginal);
@@ -325,24 +386,25 @@ bool install() {
     hookSignature(SignatureId::GameModeInteract, reinterpret_cast<void*>(gameModeInteractDetour), &gameModeInteractOriginal);
     hookSignature(SignatureId::SurvivalModeInteract, reinterpret_cast<void*>(survivalModeInteractDetour), &survivalModeInteractOriginal);
     hookSignature(SignatureId::GameModeAttackInternal, reinterpret_cast<void*>(gameModeAttackDetour), &gameModeAttackOriginal);
-    hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
     hookSignature(SignatureId::ContainerScreenControllerOpen, reinterpret_cast<void*>(containerOpenDetour), &containerOpenOriginal);
     hookSignature(SignatureId::ContainerScreenControllerDtor, reinterpret_cast<void*>(containerCloseDetour), &containerCloseOriginal);
     hookSignature(SignatureId::ChatScreenOpen, reinterpret_cast<void*>(chatOpenDetour), &chatOpenOriginal);
     hookSignature(SignatureId::ChatScreenDtor, reinterpret_cast<void*>(chatCloseDetour), &chatCloseOriginal);
     hookSignature(SignatureId::ContainerScreenControllerOnContainerSlotSelected, reinterpret_cast<void*>(containerSlotSelectedDetour), &containerSlotSelectedOriginal);
     hookEgl();
-    installed = tickOriginal != nullptr && clientUpdateOriginal != nullptr;
+    installed = true;
     return installed;
 }
 
 void uninstall() {
     std::lock_guard lock(installMutex);
+    unhookClientUpdate();
     for (std::size_t i = 0; i < handleCount; ++i) {
         if (handles[i]) bedrocktools::hooks::remove(handles[i]);
         handles[i] = nullptr;
     }
     handleCount = 0;
+    tickOriginal = nullptr;
     installed = false;
     currentClientInstance.store(nullptr, std::memory_order_release);
 }

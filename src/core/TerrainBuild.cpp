@@ -9,7 +9,7 @@
 namespace bedrocktools::core::terrain {
 namespace {
 
-using BuildFn = void (*)(sdk::RenderChunkBuilder*, const sdk::RenderChunkGeometry*, bool, int, bool, const void*);
+using BuildFn = void (*)(const sdk::RenderChunkGeometry*, sdk::RenderChunkBuilder*, bool, int, bool, const void*);
 using Clock = std::chrono::steady_clock;
 using SetAllDirtyFn = void (*)(sdk::RenderChunkCoordinator*, bool, bool);
 
@@ -29,11 +29,11 @@ private:
     const Build* previous;
 };
 
-void buildDetour(sdk::RenderChunkBuilder* builder, const sdk::RenderChunkGeometry* geometry,
+void buildDetour(const sdk::RenderChunkGeometry* geometry, sdk::RenderChunkBuilder* builder,
                  bool transparentLeaves, int lightingType, bool forExport, const void* capabilities) {
     const Build build{builder, geometry};
     const ScopedBuild scope(forExport || !builder || !geometry ? nullptr : &build);
-    buildOriginal(builder, geometry, transparentLeaves, lightingType, forExport, capabilities);
+    buildOriginal(geometry, builder, transparentLeaves, lightingType, forExport, capabilities);
 }
 
 }
@@ -41,7 +41,7 @@ void buildDetour(sdk::RenderChunkBuilder* builder, const sdk::RenderChunkGeometr
 bool install() {
     std::scoped_lock lock(installMutex);
     if (buildHook) return true;
-    const auto address = memory::resolve(memory::SignatureId::RenderChunkBuilderBuild);
+    const auto address = memory::resolve(memory::SignatureId::RenderChunkGeometryBuild);
     setAllDirty = reinterpret_cast<SetAllDirtyFn>(memory::resolve(memory::SignatureId::RenderChunkCoordinatorSetAllDirty));
     if (!address || !setAllDirty) return false;
     buildHook = hooks::install(reinterpret_cast<void*>(address), reinterpret_cast<void*>(buildDetour),

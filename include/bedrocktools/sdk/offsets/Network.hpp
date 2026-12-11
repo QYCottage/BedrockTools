@@ -15,6 +15,10 @@ inline constexpr std::size_t Size = 0x30;
 inline constexpr std::size_t mHandlerDispatcher = 0x20;
 }
 
+namespace PacketSender {
+inline constexpr std::size_t SendToServerSlot = 3;
+}
+
 namespace ResourcePacksInfoPacket {
 inline constexpr std::size_t mResourcePackRequired = 0x30;
 inline constexpr std::size_t mForceDisableVibrantVisuals = 0x33;
@@ -40,16 +44,16 @@ inline constexpr std::size_t mEntriesEnd = 0x38;
 }
 
 namespace TextPacketPayload {
-inline constexpr std::size_t mBody = 0x60;
+inline constexpr std::size_t mBody = 0x58;
 inline constexpr std::size_t mVariantIndex = 0x98;
 namespace AuthorAndMessage {
-inline constexpr std::size_t mType = 0x60;
-inline constexpr std::size_t mAuthor = 0x68;
-inline constexpr std::size_t mMessage = 0x80;
+inline constexpr std::size_t mType = mBody;
+inline constexpr std::size_t mAuthor = 0x60;
+inline constexpr std::size_t mMessage = 0x78;
 }
 namespace MessageOnly {
-inline constexpr std::size_t mType = 0x60;
-inline constexpr std::size_t mMessage = 0x68;
+inline constexpr std::size_t mType = mBody;
+inline constexpr std::size_t mMessage = 0x60;
 }
 }
 
@@ -65,6 +69,10 @@ inline constexpr std::size_t mType = 0;
 
 namespace ChangeDimensionPacketPayload {
 inline constexpr std::size_t mDimensionId = 0;
+}
+
+namespace ChangeDimensionRequest {
+inline constexpr std::size_t mTargetDimension = 0x2C;
 }
 
 namespace SetTitlePacketPayload {

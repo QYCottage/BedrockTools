@@ -1,6 +1,7 @@
 #include "hiveutils.hpp"
 #include "hivemaps.hpp"
 #include "core/GameHooks.hpp"
+#include "core/ClientPackets.hpp"
 #include "core/DelayedAction.hpp"
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/events/EventBus.hpp>
@@ -12,11 +13,10 @@
 #include <array>
 #include <chrono>
 #include <cctype>
+#include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <optional>
 #include <regex>
 #include <set>
@@ -29,19 +29,14 @@ namespace {
 
 using namespace bedrocktools;
 
-using SendToServerFn = void* (*)(void*, void*);
-using GetPacketSenderFn = void* (*)(void*);
-using GetLocalPlayerFn = void* (*)(void*);
-using CreatePacketFn = std::shared_ptr<void> (*)(int);
-using SetTitleHandlerFn = void (*)(void*, void*, void*);
-using TextHandlerFn = void (*)(void*, void*, void*);
-using ChangeDimensionFn = void (*)(void*, void*);
+namespace packets = core::clientpackets;
+using packets::stripColorCodes;
+
+using SetTitleHandlerFn = void (*)(void*, void*, const sdk::SetTitlePacket*);
+using TextHandlerFn = void (*)(void*, void*, const sdk::TextPacket*);
+using ChangeDimensionFn = void (*)(void*, const void*);
 using ModalReceiveFn = void (*)(void*, void*, void*, const std::shared_ptr<void>&);
 
-SendToServerFn sSendToServer = nullptr;
-GetPacketSenderFn sGetPacketSender = nullptr;
-GetLocalPlayerFn sGetLocalPlayer = nullptr;
-CreatePacketFn sCreatePacket = nullptr;
 SetTitleHandlerFn sSetTitleOriginal = nullptr;
 TextHandlerFn sTextOriginal = nullptr;
 ChangeDimensionFn sChangeDimensionOriginal = nullptr;
@@ -53,10 +48,12 @@ std::string sCurrentTeamColor;
 std::string sLastCopiedCode;
 std::mutex sConnectionMutex;
 std::chrono::steady_clock::time_point sConnectionRepliesUntil{};
+std::optional<std::chrono::steady_clock::time_point> sConnectionProbeAt;
+std::atomic_bool sRefreshConnection{true};
+void* sConnectionClient = nullptr;
+sdk::Player* sConnectionPlayer = nullptr;
 int sDeathCount = 0;
 
-constexpr int kTextPacketId = 0x09;
-constexpr int kCommandRequestPacketId = 0x4D;
 constexpr int kModalFormResponsePacketId = 0x65;
 
 std::string trim(std::string value) {
@@ -69,25 +66,6 @@ std::string trim(std::string value) {
 std::string lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value;
-}
-
-std::string stripColorCodes(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (std::size_t i = 0; i < text.size();) {
-        const unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == 0xC2 && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xA7) {
-            i += 3;
-            continue;
-        }
-        if (c == 0xA7 && i + 1 < text.size()) {
-            i += 2;
-            continue;
-        }
-        out.push_back(text[i]);
-        ++i;
-    }
-    return out;
 }
 
 std::vector<std::string> split(std::string_view value, char delimiter) {
@@ -152,45 +130,8 @@ bool isKnownHiveGame(std::string_view value) {
     return false;
 }
 
-void ensurePacketFunctions() {
-    if (!sSendToServer) sSendToServer = reinterpret_cast<SendToServerFn>(memory::resolve(memory::SignatureId::LoopbackPacketSenderSendToServer));
-    if (!sGetPacketSender) sGetPacketSender = reinterpret_cast<GetPacketSenderFn>(memory::resolve(memory::SignatureId::ClientInstanceGetPacketSender));
-    if (!sCreatePacket) sCreatePacket = reinterpret_cast<CreatePacketFn>(memory::resolve(memory::SignatureId::MinecraftPacketsCreatePacket));
-}
-
-void sendPacket(void* packet) {
-    ensurePacketFunctions();
-    void* client = core::gamehooks::clientInstance();
-    if (!packet || !client || !sSendToServer || !sGetPacketSender) return;
-    void* sender = sGetPacketSender(client);
-    if (sender) sSendToServer(sender, packet);
-}
-
-void sendCommand(const std::string& command) {
-    ensurePacketFunctions();
-    if (!sCreatePacket) return;
-    std::shared_ptr<void> packet = sCreatePacket(kCommandRequestPacketId);
-    if (!packet) return;
-    auto* payload = reinterpret_cast<std::byte*>(packet.get()) + sdk::offsets::Packet::Size;
-    *reinterpret_cast<std::string*>(payload + sdk::offsets::CommandRequestPacketPayload::mCommand) = command;
-    *reinterpret_cast<std::uint8_t*>(payload + sdk::offsets::CommandRequestPacketPayload::mOrigin + sdk::offsets::CommandOriginData::mType) = 0;
-    *reinterpret_cast<bool*>(payload + sdk::offsets::CommandRequestPacketPayload::mInternalSource) = true;
-    sendPacket(packet.get());
-}
-
-void sendChat(const std::string& message) {
-    ensurePacketFunctions();
-    if (!sCreatePacket || message.empty()) return;
-    std::shared_ptr<void> packet = sCreatePacket(kTextPacketId);
-    if (!packet) return;
-    auto* payload = reinterpret_cast<std::byte*>(packet.get()) + sdk::offsets::Packet::Size;
-    auto* oldMessage = reinterpret_cast<std::string*>(payload + sdk::offsets::TextPacketPayload::MessageOnly::mMessage);
-    oldMessage->~basic_string();
-    *reinterpret_cast<std::uint32_t*>(payload + sdk::offsets::TextPacketPayload::mVariantIndex) = 1;
-    *reinterpret_cast<std::uint8_t*>(payload + sdk::offsets::TextPacketPayload::AuthorAndMessage::mType) = 1;
-    new (payload + sdk::offsets::TextPacketPayload::AuthorAndMessage::mAuthor) std::string();
-    new (payload + sdk::offsets::TextPacketPayload::AuthorAndMessage::mMessage) std::string(message);
-    sendPacket(packet.get());
+bool sendCommand(const std::string& command) {
+    return packets::sendCommand(core::gamehooks::clientInstance(), command);
 }
 
 void processPendingRequeue(void* client) {
@@ -199,81 +140,108 @@ void processPendingRequeue(void* client) {
         sRequeueAction.cancel();
         return;
     }
-    void* player = client && sGetLocalPlayer ? sGetLocalPlayer(client) : nullptr;
+
+    const auto now = std::chrono::steady_clock::now();
+    auto* player = packets::localPlayer(client);
+    const bool refresh = sRefreshConnection.exchange(false);
+    if (refresh || client != sConnectionClient || player != sConnectionPlayer) {
+        sConnectionClient = client;
+        sConnectionPlayer = player;
+        sRequeueAction.cancel();
+        sRequeueAction.resetCooldown();
+        sCurrentGame.clear();
+        sCurrentTeamColor.clear();
+        sLastCopiedCode.clear();
+        sDeathCount = 0;
+        sConnectionProbeAt.reset();
+        if (player) sConnectionProbeAt = now + std::chrono::milliseconds(500);
+        std::lock_guard lock(sConnectionMutex);
+        sConnectionRepliesUntil = {};
+    }
+    if (sConnectionProbeAt && now >= *sConnectionProbeAt) {
+        {
+            std::lock_guard lock(sConnectionMutex);
+            sConnectionRepliesUntil = now + std::chrono::seconds(5);
+        }
+        if (packets::sendCommand(client, "/connection")) {
+            sConnectionProbeAt.reset();
+        } else {
+            sConnectionProbeAt = now + std::chrono::milliseconds(500);
+            std::lock_guard lock(sConnectionMutex);
+            sConnectionRepliesUntil = {};
+        }
+    }
+
     auto command = sRequeueAction.take(client, player);
-    if (command && !sCurrentGame.empty() && lower(sCurrentGame).find("hub") == std::string::npos) sendCommand(*command);
+    if (command && !sCurrentGame.empty() && lower(sCurrentGame).find("hub") == std::string::npos) {
+        packets::sendCommand(client, *command);
+    }
 }
 
 void requeue(bool immediate = false) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
-    if (!mod || !mod->enabled || sCurrentGame.empty() || !sGetLocalPlayer) return;
+    if (!mod || !mod->enabled || sCurrentGame.empty() || sRefreshConnection.load()) return;
     if (lower(sCurrentGame).find("hub") != std::string::npos) return;
     void* client = core::gamehooks::clientInstance();
-    void* player = client ? sGetLocalPlayer(client) : nullptr;
+    auto* player = packets::localPlayer(client);
     if (immediate) sRequeueAction.cancel();
     sRequeueAction.schedule(client, player, immediate ? 0 : mod->requeueDelaySeconds,
                             mod->useHub ? "/hub" : "/q " + sCurrentGame);
-    if (immediate) processPendingRequeue(client);
 }
 
 void resetRequeueCooldown() {
     sRequeueAction.resetCooldown();
 }
 
-void requestConnection() {
-    {
-        std::lock_guard lock(sConnectionMutex);
-        sConnectionRepliesUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    }
-    sendCommand("/connection");
-}
-
-std::string textPacketMessage(void* packet) {
-    if (!packet) return {};
-    auto* payload = reinterpret_cast<std::byte*>(packet) + sdk::offsets::Packet::Size;
-    const std::uint32_t variant = *reinterpret_cast<std::uint32_t*>(payload + sdk::offsets::TextPacketPayload::mVariantIndex);
-    if (variant == 1) return *reinterpret_cast<std::string*>(payload + sdk::offsets::TextPacketPayload::AuthorAndMessage::mMessage);
-    if (variant == 0 || variant == 2) return *reinterpret_cast<std::string*>(payload + sdk::offsets::TextPacketPayload::MessageOnly::mMessage);
-    return {};
-}
-
-bool captureConnectionMessage(void* packet, const std::string& message) {
-    if (!packet) return false;
-    auto* payload = static_cast<std::byte*>(packet) + sdk::offsets::Packet::Size;
-    const auto variant = *reinterpret_cast<std::uint32_t*>(payload + sdk::offsets::TextPacketPayload::mVariantIndex);
-    if (variant == 1 && !reinterpret_cast<std::string*>(payload +
-        sdk::offsets::TextPacketPayload::AuthorAndMessage::mAuthor)->empty()) return false;
+bool captureConnectionMessage(const sdk::TextPacket& packet) {
+    if (!packet.author().empty() || sRefreshConnection.load()) return false;
     std::lock_guard lock(sConnectionMutex);
     if (std::chrono::steady_clock::now() >= sConnectionRepliesUntil) return false;
-    bool recognized = false;
-    for (const auto& line : split(lower(stripColorCodes(message)), '\n')) {
-        if (!line.starts_with("you are connected") && !line.starts_with("you are currently connected") &&
-            !line.starts_with("connected to server") && !line.starts_with("server ip:") &&
-            !line.starts_with("server address:")) return false;
-        recognized = true;
-        static constexpr std::string_view marker = "you are connected to server name ";
-        if (!line.starts_with(marker)) continue;
-        std::string server = trim(line.substr(marker.size()));
-        server.erase(std::remove_if(server.begin(), server.end(),
-            [](unsigned char c) { return std::isdigit(c) != 0; }), server.end());
-        const std::string game = isKnownHiveGame(server) ? server : std::string();
-        if (game != sCurrentGame) sRequeueAction.cancel();
-        sCurrentGame = game;
+
+    std::optional<std::string> detectedGame;
+    const auto lines = split(lower(stripColorCodes(packet.message())), '\n');
+    if (lines.empty()) return false;
+    for (const auto& line : lines) {
+        std::string_view reply = line;
+        if (reply.starts_with("» ")) reply.remove_prefix(std::string_view("» ").size());
+        if (!reply.starts_with("you are connected") && !reply.starts_with("you are currently connected") &&
+            !reply.starts_with("connected to server") && !reply.starts_with("server ip:") &&
+            !reply.starts_with("server address:")) return false;
+
+        constexpr std::string_view marker = "server name";
+        const auto name = reply.find(marker);
+        if (name == std::string_view::npos) continue;
+        auto server = trim(std::string(reply.substr(name + marker.size())));
+        if (server.starts_with(':')) server = trim(server.substr(1));
+        const auto separator = server.find_first_of(" \t\r");
+        if (separator != std::string::npos) server.resize(separator);
+        const auto suffix = server.find_last_not_of("0123456789-_.");
+        if (suffix == std::string::npos) continue;
+        server.resize(suffix + 1);
+        if (isKnownHiveGame(server)) detectedGame = std::move(server);
     }
-    return recognized;
+
+    if (detectedGame && *detectedGame != sCurrentGame) {
+        sRequeueAction.cancel();
+        sCurrentGame = std::move(*detectedGame);
+    }
+    return true;
 }
 
 bool titleShouldRequeue(const std::string& text) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
     if (!mod || !mod->autoRequeue || !mod->autoRequeueSoloMode) return false;
-    return text.find("\xC2\xA7" "cYou died!") != std::string::npos ||
-           text.find("\xC2\xA7" "7You're spectating the") != std::string::npos;
+    const auto title = stripColorCodes(text);
+    return title == "You died!" || title.starts_with("You're spectating the");
 }
 
 bool textShouldRequeue(const std::string& text) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
     if (!mod) return false;
-    if (mod->autoRequeue && mod->autoRequeueGameOver && text == "\xC2\xA7" "c\xC2\xA7" "l\xC2\xBB \xC2\xA7" "r\xC2\xA7" "c\xC2\xA7" "lGame OVER!") return true;
+    if (mod->autoRequeue && mod->autoRequeueGameOver) {
+        const auto message = trim(lower(stripColorCodes(text)));
+        if (message == "game over!" || message == "» game over!") return true;
+    }
     if (mod->autoRequeue && mod->autoRequeueTeamElimination) {
         if (text.length() > 27 && text.substr(12, 15) == "You are on the ") sCurrentTeamColor = text.substr(27, text.length() - 28);
         if (!sCurrentTeamColor.empty() && text.find("\xC2\xA7" "7has been \xC2\xA7" "cELIMINATED\xC2\xA7" "7!") != std::string::npos && text.find(sCurrentTeamColor) != std::string::npos) return true;
@@ -316,7 +284,7 @@ void handleAnnounceVote(const std::string& message) {
     if (map.empty()) return;
     std::string output = mod->announceVoteMessage;
     for (std::size_t pos = output.find("{map}"); pos != std::string::npos; pos = output.find("{map}", pos + map.size())) output.replace(pos, 5, map);
-    sendChat(output);
+    packets::sendChat(core::gamehooks::clientInstance(), output);
 }
 
 void handleMapAvoider(const std::string& message) {
@@ -401,44 +369,41 @@ std::optional<int> preferredMapIndex(const std::vector<std::string>& maps) {
     return std::nullopt;
 }
 
-void sendModalResponse(std::uint32_t formId, int buttonIndex) {
-    ensurePacketFunctions();
-    if (!sCreatePacket) return;
-    std::shared_ptr<void> packet = sCreatePacket(kModalFormResponsePacketId);
-    if (!packet) return;
-    auto* base = reinterpret_cast<std::byte*>(packet.get());
-    auto* payload = base + sdk::offsets::Packet::Size;
-    std::memset(payload, 0, sdk::offsets::ModalFormResponsePacketPayload::Size);
-    *reinterpret_cast<std::uint32_t*>(payload + sdk::offsets::ModalFormResponsePacketPayload::mFormId) = formId;
-    *reinterpret_cast<std::int64_t*>(payload + sdk::offsets::ModalFormResponsePacketPayload::mJsonValue) = buttonIndex;
-    *reinterpret_cast<std::uint8_t*>(payload + sdk::offsets::ModalFormResponsePacketPayload::mJsonValueType) = 1;
-    *reinterpret_cast<bool*>(payload + sdk::offsets::ModalFormResponsePacketPayload::mJsonResponseHasValue) = true;
-    sendPacket(packet.get());
+bool sendModalResponse(std::uint32_t formId, int buttonIndex) {
+    auto packet = packets::create(kModalFormResponsePacketId);
+    if (!packet) return false;
+    using namespace sdk::offsets::ModalFormResponsePacketPayload;
+    void* payload = packet->payload();
+    sdk::field<std::uint32_t>(payload, mFormId) = formId;
+    sdk::field<std::int64_t>(payload, mJsonValue) = buttonIndex;
+    sdk::field<std::uint8_t>(payload, mJsonValueType) = 1;
+    sdk::field<bool>(payload, mJsonResponseHasValue) = true;
+    return packets::send(core::gamehooks::clientInstance(), packet);
 }
 
 bool handleMapVoteModal(void* packet) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
-    if (!mod || !mod->enabled || !mod->autoMapVote || !packet || sCurrentGame.empty()) return false;
+    if (!mod || !mod->enabled || !mod->autoMapVote || !packet || sRefreshConnection.load() || sCurrentGame.empty()) return false;
     auto* payload = reinterpret_cast<std::byte*>(packet) + sdk::offsets::Packet::Size;
     const std::uint32_t formId = *reinterpret_cast<std::uint32_t*>(payload + sdk::offsets::ModalFormRequestPacketPayload::mFormId);
     const std::string& formJson = *reinterpret_cast<std::string*>(payload + sdk::offsets::ModalFormRequestPacketPayload::mFormJson);
-    if (!nlohmann::json::accept(formJson)) return false;
     nlohmann::json form = nlohmann::json::parse(formJson, nullptr, false);
     if (!form.is_object() || !form.contains("title") || !form["title"].is_string() || !form.contains("buttons") || !form["buttons"].is_array()) return false;
     if (lower(trim(stripColorCodes(form["title"].get<std::string>()))) != "choose map") return false;
     std::vector<std::string> maps;
     for (const auto& button : form["buttons"]) {
-        if (!button.is_object() || !button.contains("text") || !button["text"].is_string()) continue;
+        if (!button.is_object() || !button.contains("text") || !button["text"].is_string()) {
+            maps.emplace_back();
+            continue;
+        }
         std::string name = button["text"].get<std::string>();
         const std::size_t newline = name.find('\n');
         if (newline != std::string::npos) name.resize(newline);
         name = trim(stripColorCodes(name));
-        if (!name.empty()) maps.push_back(std::move(name));
+        maps.push_back(std::move(name));
     }
     auto index = preferredMapIndex(maps);
-    if (!index) return false;
-    sendModalResponse(formId, *index);
-    return true;
+    return index && sendModalResponse(formId, *index);
 }
 
 void modalReceiveDetour(void* dispatcher, void* networkIdentifier, void* netEventCallback, const std::shared_ptr<void>& packet) {
@@ -446,56 +411,47 @@ void modalReceiveDetour(void* dispatcher, void* networkIdentifier, void* netEven
     if (sModalOriginal) sModalOriginal(dispatcher, networkIdentifier, netEventCallback, packet);
 }
 
-void setTitleDetour(void* handler, void* source, void* packet) {
-    if (sSetTitleOriginal) sSetTitleOriginal(handler, source, packet);
+void setTitleDetour(void* handler, void* source, const sdk::SetTitlePacket* packet) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
-    if (!mod || !mod->enabled || !packet) return;
-    auto* payload = reinterpret_cast<std::byte*>(packet) + sdk::offsets::Packet::Size;
-    const int type = *reinterpret_cast<int*>(payload + sdk::offsets::SetTitlePacketPayload::mType);
-    const std::string text = *reinterpret_cast<std::string*>(payload + sdk::offsets::SetTitlePacketPayload::mTitleText);
-    handleCustomServerTitle(text);
-    if ((type == 0 || type == 1) && titleShouldRequeue(text)) requeue();
+    if (mod && mod->enabled && packet && packet->isPlainTitle()) {
+        const auto& text = packet->text();
+        handleCustomServerTitle(text);
+        if (titleShouldRequeue(text)) requeue();
+    }
+    sSetTitleOriginal(handler, source, packet);
 }
 
-void textDetour(void* handler, void* source, void* packet) {
-    HiveUtilsModule* mod = HiveUtilsModule::instance;
-    if (!mod || !mod->enabled) {
-        if (sTextOriginal) sTextOriginal(handler, source, packet);
-        return;
-    }
-    const std::string message = textPacketMessage(packet);
-    if (captureConnectionMessage(packet, message)) {
-        if (mod->showConnectionMessages && sTextOriginal) sTextOriginal(handler, source, packet);
-        return;
-    }
-    if (message.find("Could not connect") != std::string::npos || message.find("server is full") != std::string::npos) {
-        resetRequeueCooldown();
-        requeue();
-    }
-    handleAnnounceVote(message);
-    handleDeathCounter(message);
-    handleMapAvoider(message);
-    handleAutoAccept(message);
-    if (textShouldRequeue(message)) requeue();
-    if (shouldHideText(message)) return;
-    if (sTextOriginal) sTextOriginal(handler, source, packet);
-}
-
-void changeDimensionDetour(void* player, void* packet) {
-    sRequeueAction.cancel();
+void textDetour(void* handler, void* source, const sdk::TextPacket* packet) {
     HiveUtilsModule* mod = HiveUtilsModule::instance;
     if (mod && mod->enabled && packet) {
-        auto* payload = reinterpret_cast<std::byte*>(packet) + sdk::offsets::Packet::Size;
-        const int dimension = *reinterpret_cast<int*>(payload + sdk::offsets::ChangeDimensionPacketPayload::mDimensionId);
-        if (dimension == 0) {
-            sCurrentGame.clear();
-            sCurrentTeamColor.clear();
-            requestConnection();
+        const auto& message = packet->message();
+        if (captureConnectionMessage(*packet)) {
+            if (!mod->showConnectionMessages) return;
+        } else {
+            if (!packet->isPlayerChat()) {
+                if (message.find("Could not connect") != std::string::npos || message.find("server is full") != std::string::npos) {
+                    resetRequeueCooldown();
+                    requeue();
+                }
+                handleAnnounceVote(message);
+                handleDeathCounter(message);
+                handleMapAvoider(message);
+                handleAutoAccept(message);
+                if (textShouldRequeue(message)) requeue();
+            }
+            if (shouldHideText(message)) return;
         }
     }
-    if (sChangeDimensionOriginal) sChangeDimensionOriginal(player, packet);
+    sTextOriginal(handler, source, packet);
 }
 
+void changeDimensionDetour(void* player, const void* request) {
+    sRequeueAction.cancel();
+    if (request && sdk::field<int>(request, sdk::offsets::ChangeDimensionRequest::mTargetDimension) == 0) {
+        sRefreshConnection.store(true);
+    }
+    sChangeDimensionOriginal(player, request);
+}
 
 struct HiveGameOption {
     std::string_view id;
@@ -733,7 +689,6 @@ HiveUtilsModule::~HiveUtilsModule() {
 }
 
 void HiveUtilsModule::onInit() {
-    sGetLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(memory::resolve(memory::SignatureId::ClientInstanceGetLocalPlayer));
     events::bus().subscribe<events::ClientInstanceUpdateEvent>([](auto& event) {
         processPendingRequeue(event.clientInstance);
     });
@@ -748,9 +703,7 @@ void HiveUtilsModule::onInit() {
 
 void HiveUtilsModule::onEnable() {
     sRequeueAction.cancel();
-    sCurrentGame.clear();
-    sCurrentTeamColor.clear();
-    requestConnection();
+    sRefreshConnection.store(true);
 }
 
 void HiveUtilsModule::onDisable() {

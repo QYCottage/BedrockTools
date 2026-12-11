@@ -1,6 +1,6 @@
 format = 4
 id = "github.com/QYCottage/BedrockTools"
-version = "1.5.16"
+version = "1.5.17"
 
 [info]
 name = "BedrockTools"
