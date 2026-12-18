@@ -49,6 +49,7 @@ private:
     std::uint8_t  m_originalBytes[12] = {};
 
     std::atomic<bedrocktools::sdk::Player*> m_lastPlayer{nullptr};
+    std::atomic<std::int64_t> m_lastTickMs{0};
     std::atomic<int> m_dayTicks{-1};
     std::atomic<bool> m_daylightApplies{true};
     std::mutex m_patchMutex;

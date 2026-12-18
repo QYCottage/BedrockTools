@@ -11,6 +11,7 @@
 #include <pl/ModMenuConfig.hpp>
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <string_view>
 
@@ -54,11 +55,20 @@ constexpr int EndDimensionId = 2;
 constexpr int TicksPerDay = 24000;
 constexpr int TicksPerSecond = 20;
 
+// A cached player is only dereferenced while ticks keep arriving, so a player that
+// left the world cannot be read from a config callback.
+constexpr std::int64_t PlayerStaleMs = 250;
+
 // The sky is still bright at 12000 (sunset) and from 23000 (sunrise), so the fade
 // runs inside the dark window and never replaces a bright sky.
 constexpr int NightStart = 13000;
 constexpr int NightEnd = 23000;
 constexpr int MaxRampTicks = (NightEnd - NightStart) / 2;
+
+std::int64_t nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 using TimeFn = int (*)(void* level);
 TimeFn g_getTime = nullptr;
@@ -138,6 +148,7 @@ void FullbrightModule::onInit() {
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>(
         [this](auto& event) {
             m_lastPlayer.store(event.player, std::memory_order_relaxed);
+            m_lastTickMs.store(nowMs(), std::memory_order_relaxed);
             if (!m_autoTime || !g_getTime) return;
             refreshClockState();
             if (!enabled) return;
@@ -152,7 +163,9 @@ void FullbrightModule::onEnable() {
 }
 
 void FullbrightModule::refreshClockState() {
-    auto* player = m_lastPlayer.load(std::memory_order_relaxed);
+    const bool live = nowMs() - m_lastTickMs.load(std::memory_order_relaxed) <= PlayerStaleMs;
+    if (!live) m_lastPlayer.store(nullptr, std::memory_order_relaxed);
+    auto* player = live ? m_lastPlayer.load(std::memory_order_relaxed) : nullptr;
     auto* level = player ? player->level() : nullptr;
     if (!level || !g_getTime) {
         m_dayTicks.store(-1, std::memory_order_relaxed);
