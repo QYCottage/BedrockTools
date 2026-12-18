@@ -49,6 +49,8 @@ void ConfigManager::load() {
                     mod->loadConfig(modulesObj[mod->name]);
                 } else if (std::string_view(mod->name) == "Hive Utils" && modulesObj.contains("AutoReQ")) {
                     mod->loadConfig(modulesObj["AutoReQ"]);
+                } else if (std::string_view(mod->name) == "Dynamic Brightness" && modulesObj.contains("Fullbright")) {
+                    mod->loadConfig(modulesObj["Fullbright"]);
                 }
             }
         }
