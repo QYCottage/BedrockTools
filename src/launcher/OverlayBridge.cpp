@@ -20,6 +20,7 @@ JavaVM* javaVm = nullptr;
 std::atomic_bool ready{false};
 std::atomic_bool queued{false};
 std::atomic_bool visible{false};
+std::atomic<float> opacity{1.0f};
 std::atomic_bool reset{false};
 std::mutex initializationMutex;
 std::atomic<std::int64_t> nextPoll{0};
@@ -50,6 +51,7 @@ struct JavaApi {
     jmethodID pauseOpen = nullptr;
     jmethodID setPadding = nullptr;
     jmethodID setBackgroundColor = nullptr;
+    jmethodID setAlpha = nullptr;
     jfieldID activity = nullptr;
     jfieldID buttons = nullptr;
     jfieldID editor = nullptr;
@@ -205,8 +207,11 @@ void JNICALL runTask(JNIEnv* env, jobject) {
                     auto view = env->GetObjectField(overlay, api.overlayView);
                     if (view) {
                         const bool hasIcon = env->GetBooleanField(overlay, api.iconVisible);
+                        const bool editing = env->GetBooleanField(manager, api.editor);
                         java.call(view, api.setPadding, 0, 0, 0, 0);
-                        if (!hasIcon && !env->GetBooleanField(manager, api.editor)) {
+                        java.call(view, api.setAlpha,
+                            static_cast<jfloat>(editing ? 1.0f : opacity.load(std::memory_order_relaxed)));
+                        if (!hasIcon && !editing) {
                             const bool active = env->GetBooleanField(overlay, api.active);
                             java.call(view, api.setBackgroundColor,
                                 static_cast<jint>(active ? 0xFFC6C6C6u : 0xFF8B8B8Bu));
@@ -314,6 +319,7 @@ void initializeOverlayBridge(JavaVM* vm) {
         STATIC_METHOD(pauseOpen, input, "isPauseMenuOpen", "()Z");
         METHOD(setPadding, view, "setPadding", "(IIII)V");
         METHOD(setBackgroundColor, view, "setBackgroundColor", "(I)V");
+        METHOD(setAlpha, view, "setAlpha", "(F)V");
         FIELD(activity, manager, "activity", "Landroid/app/Activity;");
         FIELD(buttons, manager, "externalButtonOverlayMap", "Ljava/util/Map;");
         FIELD(editor, manager, "hudEditorMode", "Z");
@@ -337,6 +343,10 @@ void initializeOverlayBridge(JavaVM* vm) {
 void setFreelookOverlayVisible(bool value) {
     visible.store(value, std::memory_order_release);
     postTask();
+}
+
+void setFreelookOverlayOpacity(float value) {
+    if (opacity.exchange(value, std::memory_order_relaxed) != value) postTask();
 }
 
 void resetFreelookOverlay() {

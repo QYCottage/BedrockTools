@@ -32,7 +32,7 @@ def build_manifest(values: dict[str, str]) -> dict[str, object]:
         "author": values["Author"],
         "description": values["Description"],
         "version": values["Version"],
-        "minecraft_versions": ["1.26.7x.x"],
+        "minecraft_versions": ["1.26.71*"],
         "entry": "libBedrockTools.so",
         "icon": "icon.png",
         "overwrite_files": ["icon.png", "resources/minecraft.ttf"],
@@ -40,17 +40,21 @@ def build_manifest(values: dict[str, str]) -> dict[str, object]:
     }
 
 
-def write_package(library: Path, icon: Path, font: Path, version_header: Path, output: Path) -> None:
+def write_package(library: Path, icon: Path | None, font: Path, version_header: Path, output: Path) -> None:
     files = {
         "libBedrockTools.so": library,
-        "icon.png": icon,
         "resources/minecraft.ttf": font,
     }
+    if icon is not None and icon.is_file():
+        files["icon.png"] = icon
     for path in (*files.values(), version_header):
         if not path.is_file():
             raise FileNotFoundError(f"Package input not found: {path}")
 
     manifest = build_manifest(parse_version(version_header))
+    if "icon.png" not in files:
+        manifest.pop("icon")
+        manifest["overwrite_files"].remove("icon.png")
     manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as temp_dir:
@@ -79,12 +83,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--icon", required=True, type=Path)
+    parser.add_argument("--without-icon", action="store_true")
     parser.add_argument("--font", required=True, type=Path)
     parser.add_argument("--version-header", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        write_package(args.library.resolve(), args.icon.resolve(), args.font.resolve(), args.version_header.resolve(), args.output.resolve())
+        icon = None if args.without_icon else args.icon.resolve()
+        write_package(args.library.resolve(), icon, args.font.resolve(), args.version_header.resolve(), args.output.resolve())
     except Exception as error:
         print(error, file=sys.stderr)
         return 1

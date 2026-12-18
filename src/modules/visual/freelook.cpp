@@ -12,7 +12,9 @@
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <pl/Logger.hpp>
 #include <pl/ModMenu.hpp>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -365,6 +367,10 @@ void FreelookModule::loadConfig(const nlohmann::json& j) {
     if (config.contains("m_overlayToggle") && config["m_overlayToggle"].is_boolean()) {
         m_overlayToggle = config["m_overlayToggle"].get<bool>();
     }
+    if (const auto value = config.find("buttonOpacity"); value != config.end() && value->is_number()) {
+        const auto opacity = value->get<float>();
+        if (std::isfinite(opacity)) m_buttonOpacity = std::clamp(opacity, 0.0f, 1.0f);
+    }
     Module::loadConfig(config);
     updateButton();
 }
@@ -372,9 +378,11 @@ void FreelookModule::loadConfig(const nlohmann::json& j) {
 void FreelookModule::saveConfig(nlohmann::json& j) {
     Module::saveConfig(j);
     j["m_overlayToggle"] = m_overlayToggle;
+    j["buttonOpacity"] = m_buttonOpacity;
 }
 
 void FreelookModule::updateButton() {
+    launcher::setFreelookOverlayOpacity(m_buttonOpacity);
     if (!m_overlayToggle) {
         pl::modmenu::unregisterButton(buttonId);
         m_buttonRegistered = false;
